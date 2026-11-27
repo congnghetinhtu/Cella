@@ -13,6 +13,8 @@ struct CueLabView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var newAlbumName = ""
     @State private var showSuccess = false
+    @State private var existingAlbums: [String] = []
+    @State private var coverImage: NSImage?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -25,23 +27,51 @@ struct CueLabView: View {
                     tracksSection
                     renameSection
                     optionsSection
-                    if let err = draft.error {
-                        Text(err).font(.system(size: 12)).foregroundStyle(.red)
-                    }
-                    if showSuccess, let url = draft.didExportURL {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                            Text("Wrote \(url.lastPathComponent)").font(.system(size: 12, weight: .medium, design: .rounded))
-                            Spacer()
-                            Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                                .buttonStyle(AeroButtonStyle(prominent: true))
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        }
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(theme.textSecondary.opacity(0.08)))
-                    }
                 }
                 .padding(20)
+            }
+            if let err = draft.error {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button { draft.error = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.16)))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.red.opacity(0.35), lineWidth: 1))
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+            }
+            if showSuccess, let url = draft.didExportURL {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("Wrote \(url.lastPathComponent)")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                        .buttonStyle(AeroButtonStyle(prominent: true))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10).fill(theme.textSecondary.opacity(0.10)))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
             }
             footer
         }
@@ -49,13 +79,43 @@ struct CueLabView: View {
         .background(theme.screenBackground.opacity(0.85))
         .background(.ultraThinMaterial)
         .aeroGloss(radius: 18, opacity: 0.10)
-        .onAppear {
-            if let lib = libraryURL {
-                let packs = ClusterLibrary.scan(lib).packs
-                if let first = packs.first, draft.targetPackURL == nil {
-                    draft.targetPackURL = first.url
+        .task {
+            guard draft.targetPackURL == nil else { return }
+            if let first = packs.first {
+                draft.targetPackURL = first.url
+                draft.targetAlbumName = ""
+            } else if let lib = libraryURL {
+                let firstURL = await Task.detached(priority: .userInitiated) {
+                    ClusterLibrary.scan(lib).packs.first?.url
+                }.value
+                if !Task.isCancelled, let firstURL, draft.targetPackURL == nil {
+                    draft.targetPackURL = firstURL
                     draft.targetAlbumName = ""
                 }
+            }
+        }
+        .task(id: draft.targetPackURL) {
+            guard let packURL = draft.targetPackURL else {
+                existingAlbums = []
+                return
+            }
+            let names = await Task.detached(priority: .userInitiated) {
+                ClusterLibrary.albums(in: packURL).map { $0.folderName.isEmpty ? $0.name : $0.folderName }
+            }.value
+            if !Task.isCancelled {
+                existingAlbums = names
+            }
+        }
+        .task(id: draft.coverURL) {
+            guard let url = draft.coverURL else {
+                coverImage = nil
+                return
+            }
+            let img = await Task.detached(priority: .userInitiated) {
+                NSImage(contentsOf: url)
+            }.value
+            if !Task.isCancelled {
+                coverImage = img
             }
         }
     }
@@ -110,7 +170,7 @@ struct CueLabView: View {
                 }
                 Divider().background(theme.textSecondary.opacity(0.12))
                 HStack(spacing: 10) {
-                    if let cover = draft.coverURL, let img = NSImage(contentsOf: cover) {
+                    if let img = coverImage {
                         Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
                             .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8))
                     } else {
@@ -158,6 +218,7 @@ struct CueLabView: View {
                             Button(pack.name) {
                                 draft.targetPackURL = pack.url
                                 draft.targetAlbumName = ""
+                                newAlbumName = ""
                             }
                         }
                     } label: {
@@ -170,7 +231,9 @@ struct CueLabView: View {
                         .padding(.horizontal, 10).padding(.vertical, 7)
                         .background(RoundedRectangle(cornerRadius: 8).fill(theme.textSecondary.opacity(0.08)))
                     }
-                    .menuStyle(.borderlessButton).buttonStyle(.plain)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
                 }
                 HStack(spacing: 10) {
                     Text("Album").font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(theme.textSecondary).frame(width: 70, alignment: .leading)
@@ -188,7 +251,9 @@ struct CueLabView: View {
                         .padding(.horizontal, 10).padding(.vertical, 7)
                         .background(RoundedRectangle(cornerRadius: 8).fill(theme.textSecondary.opacity(0.08)))
                     }
-                    .menuStyle(.borderlessButton).buttonStyle(.plain)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
                 }
                 HStack(spacing: 10) {
                     Text("").frame(width: 70)
@@ -227,6 +292,7 @@ struct CueLabView: View {
                     Picker("Format", selection: $draft.format) {
                         ForEach(CueLabViewModel.Format.allCases) { f in Text(f.label).tag(f) }
                     }
+                    .labelsHidden()
                     .pickerStyle(.segmented).frame(width: 260)
                     .onChange(of: draft.format) { _, _ in draft.rebuildTracks() }
                     Spacer()
@@ -257,23 +323,21 @@ struct CueLabView: View {
                 if draft.tracks.isEmpty {
                     Text("No tracks yet.").font(.system(size: 12)).foregroundStyle(theme.textSecondary)
                 } else {
-                    // Indexed once: row numbers used to be an O(n²) firstIndex
-                    // scan per row, per keystroke.
-                    ForEach(Array(draft.tracks.indices), id: \.self) { index in
-                        let trackBinding = $draft.tracks[index]
-                        let track = draft.tracks[index]
+                    let rowNumbers = Dictionary(uniqueKeysWithValues: draft.tracks.enumerated().map { ($1.id, $0 + 1) })
+                    ForEach($draft.tracks) { $track in
+                        let rowNum = rowNumbers[track.id] ?? 0
                         HStack(spacing: 8) {
-                            Text(String(format: "%02d", index + 1))
+                            Text(String(format: "%02d", rowNum))
                                 .font(.system(size: 11, design: .monospaced)).foregroundStyle(theme.textSecondary).frame(width: 24)
                             VStack(alignment: .leading, spacing: 4) {
-                                TextField("FILE name", text: trackBinding.fileName)
+                                TextField("FILE name", text: $track.fileName)
                                     .textFieldStyle(.plain).font(.system(size: 11, design: .monospaced))
                                     .onChange(of: track.fileName) { _, v in draft.updateFileName(id: track.id, fileName: v) }
                                 HStack(spacing: 6) {
-                                    TextField("TITLE (diacritics ok)", text: trackBinding.title)
+                                    TextField("TITLE (diacritics ok)", text: $track.title)
                                         .textFieldStyle(.plain).font(.system(size: 12, weight: .medium, design: .rounded))
                                         .onChange(of: track.title) { _, v in draft.updateTitle(id: track.id, title: v) }
-                                    TextField("PERFORMER", text: trackBinding.performer)
+                                    TextField("PERFORMER", text: $track.performer)
                                         .textFieldStyle(.plain).font(.system(size: 12)).foregroundStyle(theme.textSecondary)
                                         .onChange(of: track.performer) { _, v in draft.updatePerformer(id: track.id, performer: v) }
                                 }
@@ -384,11 +448,6 @@ struct CueLabView: View {
         packs.first(where: { $0.url == draft.targetPackURL })?.name
     }
 
-    private var existingAlbums: [String] {
-        guard let packURL = draft.targetPackURL else { return [] }
-        return ClusterLibrary.albums(in: packURL).map { $0.folderName.isEmpty ? $0.name : $0.folderName }
-    }
-
     private func pickSources() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
@@ -434,6 +493,5 @@ private struct GroupBox<Content: View>: View {
         .padding(14)
         .aeroCard(radius: 14, wash: 0.07)
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.13), lineWidth: 1))
     }
 }

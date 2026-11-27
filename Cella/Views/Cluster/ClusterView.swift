@@ -30,6 +30,7 @@ enum CellaContextMenu {
     private static var panel: CellaContextMenuPanel?
     private static var monitor: Any?
     private static var keyMonitor: Any?
+    private static var resignObserver: NSObjectProtocol?
 
     static func show(at screenPoint: NSPoint, theme: Theme, actions: [CellaMenuAction]) {
         close()
@@ -80,8 +81,10 @@ enum CellaContextMenu {
     static func close() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
         monitor = nil
         keyMonitor = nil
+        resignObserver = nil
         panel?.orderOut(nil)
         panel = nil
     }
@@ -92,9 +95,11 @@ enum CellaContextMenu {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { event in
             guard let panel, let content = panel.contentView else { return event }
-            let pointInPanel = content.convert(event.locationInWindow, from: nil)
-            if content.bounds.contains(pointInPanel) {
-                return event
+            if event.window === panel {
+                let pointInPanel = content.convert(event.locationInWindow, from: nil)
+                if content.bounds.contains(pointInPanel) {
+                    return event
+                }
             }
             close()
             return event
@@ -105,6 +110,13 @@ enum CellaContextMenu {
                 return nil
             }
             return event
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            close()
         }
     }
 }
@@ -134,13 +146,14 @@ struct CellaContextMenuView: View {
         }
         .padding(6)
         .frame(width: 210)
-        .background(theme.screenBackground)
+        .background(theme.screenBackground.opacity(0.75))
+        .background(.ultraThinMaterial)
+        .aeroGloss(radius: 12, opacity: 0.14)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(theme.textSecondary.opacity(0.3), lineWidth: 1)
+                .strokeBorder(.white.opacity(0.20), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
     }
 
     private func menuRow(_ action: CellaMenuAction) -> some View {
@@ -175,7 +188,7 @@ private struct MenuRowView: View {
 
             Text(action.title)
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(isHovering ? theme.textPrimary : (action.isDestructive ? Color.red : theme.textPrimary))
+                .foregroundStyle(action.isDestructive ? Color.red : theme.textPrimary)
                 .lineLimit(1)
 
             Spacer(minLength: 0)
@@ -217,6 +230,10 @@ struct RightClickCatcher: NSViewRepresentable {
         nsView.onRightClick = onRightClick
         nsView.onHoverChange = onHoverChange
     }
+
+    static func dismantleNSView(_ nsView: RightClickCatcherView, coordinator: ()) {
+        nsView.clearHoverIfNeeded()
+    }
 }
 
 final class RightClickCatcherView: NSView {
@@ -224,6 +241,20 @@ final class RightClickCatcherView: NSView {
     var onRightClick: ((NSPoint, NSWindow?) -> Void)?
     var onHoverChange: ((Bool) -> Void)?
     private var trackingArea: NSTrackingArea?
+    private var isHovered = false
+
+    func clearHoverIfNeeded() {
+        guard isHovered else { return }
+        isHovered = false
+        onHoverChange?(false)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            clearHoverIfNeeded()
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -249,10 +280,12 @@ final class RightClickCatcherView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        isHovered = true
         onHoverChange?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        isHovered = false
         onHoverChange?(false)
     }
 }
@@ -346,6 +379,11 @@ struct ClusterView: View {
             }
         }
         .animation(.snappy, value: openedPackPath)
+        .onExitCommand {
+            if openedPackPath != nil {
+                withAnimation(.snappy) { openedPackPath = nil }
+            }
+        }
         .onChange(of: openedPackPath) { _, path in
             // Mirror to the window root: ContentView dims the Metro tab bar
             // for as long as the artist chooser scene is open.
@@ -359,9 +397,9 @@ struct ClusterView: View {
             }
         }
         // Floating launch pill docked at the tab's bottom-right; hidden
-        // while the folder-open scene dims everything.
+        // on the welcome empty state and while the folder-open scene dims everything.
         .overlay(alignment: .bottomTrailing) {
-            if openedPackPath == nil {
+            if library != nil && openedPackPath == nil {
                 ClusterGuidePill(onTap: { requestGuide() })
                     .padding(.trailing, 22)
                     .padding(.bottom, 22)
@@ -486,7 +524,7 @@ struct ClusterView: View {
                         }
                         .padding(.horizontal, CardStyle.horizontalPadding)
                         .padding(.top, 8)
-                        .padding(.bottom, 40)
+                        .padding(.bottom, 76)
                     }
                 }
                 // Drop on gaps/empty area → choose playlist. Drops on cards add directly.
@@ -612,14 +650,31 @@ struct ClusterView: View {
                         Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold)).opacity(0.6)
                     }
                     .foregroundStyle(theme.tabSelectedText)
-                    .padding(.horizontal, 14).padding(.vertical, 7)
-                    .background(Capsule().fill(theme.tabBarBackground))
-                    .overlay(Capsule().stroke(theme.textSecondary.opacity(0.2), lineWidth: 1))
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(theme.tabSelectedBackground))
+                    .background(RoundedRectangle(cornerRadius: 10).fill(.ultraThinMaterial.opacity(0.4)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.25), .white.opacity(0.02)],
+                                    startPoint: .top,
+                                    endPoint: .center
+                                )
+                            )
+                            .allowsHitTesting(false)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(.white.opacity(0.16), lineWidth: 1)
+                    )
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
                 .frame(width: 150, alignment: .leading)
             } else {
-                Text("\(libraryArtists.count) artists")
+                Text("\(filteredLibraryArtists.count) artists")
                     .font(.system(size: 11))
                     .foregroundStyle(theme.textSecondary)
                     .frame(width: 150, alignment: .leading)
@@ -764,20 +819,24 @@ struct ClusterView: View {
 
     // Android app folder style: packs as folders with stacked preview, tap opens folder.
     private func artistsTimeline(_ lib: ClusterLibrary) -> some View {
-        let packs = lib.packs.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
+        let sortedPacks = lib.packs.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
+        let hasQuery = !artistSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let matchingPacks = hasQuery
+            ? sortedPacks.filter { !filteredPackArtists($0).isEmpty }
+            : sortedPacks
         return ZStack {
             ScrollView {
-                if packs.isEmpty {
+                if artistsLoading || libraryArtists.isEmpty || matchingPacks.isEmpty {
                     artistsEmptyState
                 } else {
                     CenteringFlowLayout(itemWidth: 150, itemHeight: 200, hSpacing: 20, vSpacing: 22) {
-                        ForEach(packs) { pack in
+                        ForEach(matchingPacks) { pack in
                             packFolderCell(pack, libraryURL: lib.url)
                         }
                     }
                     .padding(.horizontal, CardStyle.horizontalPadding)
-                    .padding(.vertical, 18)
-                    .padding(.bottom, 30)
+                    .padding(.top, 18)
+                    .padding(.bottom, 76)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -888,6 +947,8 @@ struct ClusterView: View {
         .clipShape(RoundedRectangle(cornerRadius: 20))
         .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.18), lineWidth: 1))
         .shadow(color: .black.opacity(0.5), radius: 30)
+        .contentShape(RoundedRectangle(cornerRadius: 20))
+        .onTapGesture {}
     }
 
     private var artistsEmptyState: some View {
@@ -1148,6 +1209,9 @@ struct ClusterView: View {
                 emptyIconScale = 1.0
             }
         }
+        .onDisappear {
+            emptyIconScale = 0.85
+        }
     }
 
     // MARK: - Actions
@@ -1263,6 +1327,10 @@ struct ClusterView: View {
             // what smeared cards over each other on every scan.
             library = scanned
             viewModel?.clusterLibrary = scanned
+            if let path = openedPackPath,
+               !scanned.packs.contains(where: { $0.url.path == path }) {
+                openedPackPath = nil
+            }
             // Artists cache refreshes only for Artists mode; entering the
             // mode reloads on demand (see onChange(clusterMode)).
             if clusterMode == .artists { reloadLibraryArtists() }
@@ -1593,6 +1661,10 @@ private struct PackCardView: View {
         return cache
     }()
 
+    static func evictCover(at url: URL) {
+        coverCache.removeObject(forKey: url as NSURL)
+    }
+
     private let joySpring: Animation = .spring(response: 0.35, dampingFraction: 0.65)
     private let popSpring: Animation = .spring(response: 0.25, dampingFraction: 0.55)
 
@@ -1734,14 +1806,17 @@ private struct PackCardView: View {
                 isPressed = false
             }
         }
-        .onAppear {
+        .task(id: "\(pack.url.path)-\(pack.trackCount)-\(pack.coverURLs.map(\.path).joined())") {
             loadImages()
-            DispatchQueue.global(qos: .utility).async {
-                let artists = ClusterLibrary.artists(in: pack.url)
-                DispatchQueue.main.async {
-                    topArtists = Array(artists.prefix(4))
-                }
-            }
+            let packURL = pack.url
+            let artists = await Task.detached(priority: .utility) {
+                ClusterLibrary.artists(in: packURL)
+            }.value
+            guard !Task.isCancelled else { return }
+            topArtists = Array(artists.prefix(4))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .clusterLibraryDidRescan)) { _ in
+            loadImages()
         }
     }
 
@@ -1823,11 +1898,14 @@ private struct PackCardView: View {
         // off-main at collage size — full-res textures on first paint was
         // the open-tab hitch.
         let urls = Array(pack.coverURLs.prefix(4))
+        let urlSet = Set(urls)
+        loadedImages = loadedImages.filter { urlSet.contains($0.key) }
         var missing: [URL] = []
         for url in urls {
             if let cached = Self.coverCache.object(forKey: url as NSURL) {
-                if loadedImages[url] == nil { loadedImages[url] = cached }
-            } else if loadedImages[url] == nil {
+                loadedImages[url] = cached
+            } else {
+                loadedImages.removeValue(forKey: url)
                 missing.append(url)
             }
         }
@@ -1928,7 +2006,7 @@ private struct ChangeLibraryButton: View {
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(isHovering ? theme.tabSelectedBackground.opacity(1.2) : theme.tabSelectedBackground)
+                    .fill(isHovering ? theme.dotActive.opacity(0.34) : theme.tabSelectedBackground)
             )
             .background(
                 RoundedRectangle(cornerRadius: 10)
@@ -2091,6 +2169,7 @@ struct PackDetailView: View {
                         }
                     }
                     .padding(.horizontal, 26)
+                    .padding(.top, 12)
                     .padding(.bottom, 26)
                 }
             }
@@ -2106,9 +2185,12 @@ struct PackDetailView: View {
                 .stroke(.white.opacity(0.14), lineWidth: 1)
         )
         .task(id: pack.url) {
-            guard !pack.url.path.isEmpty else { return }
+            guard pack.url.pathExtension.lowercased() == "cella" else { return }
             await reloadAlbums()
             refreshSiblings()
+        }
+        .onDisappear {
+            CellaContextMenu.close()
         }
         .onReceive(NotificationCenter.default.publisher(for: .clusterLibraryDidRescan)) { note in
             // Same pack rescanned (e.g. CueLab added an album) → reload live.
@@ -2206,7 +2288,7 @@ struct PackDetailView: View {
     /// packs used to freeze the UI here) and publishes on main. The orb
     /// shows and actually spins while this runs.
     private func reloadAlbums(keepExpanded: Bool = false) async {
-        guard !pack.url.path.isEmpty else { return }
+        guard pack.url.pathExtension.lowercased() == "cella" else { return }
         let url = pack.url
         albums = []
         albumsLoaded = false
@@ -2271,6 +2353,7 @@ struct PackDetailView: View {
     private var detailHeader: some View {
         HStack(spacing: 16) {
             Button {
+                CellaContextMenu.close()
                 onClose()
             } label: {
                 Circle()
@@ -2373,7 +2456,7 @@ struct PackDetailView: View {
                     Spacer(minLength: 0)
 
                     if !flat {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        Image(systemName: "chevron.right")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(isExpanded ? theme.dotActive : theme.textSecondary)
                             .frame(width: 34, height: 34)
@@ -2401,7 +2484,11 @@ struct PackDetailView: View {
                             presentAlbumMenu(at: windowPoint, window: window, album: album)
                         },
                         onHoverChange: { hovering in
-                            hoveredAlbumID = hovering ? album.id : nil
+                            if hovering {
+                                hoveredAlbumID = album.id
+                            } else if hoveredAlbumID == album.id {
+                                hoveredAlbumID = nil
+                            }
                         }
                     )
                 )
@@ -2575,8 +2662,13 @@ struct PackDetailView: View {
                     presentRowMenu(at: windowPoint, window: window, track: track, album: album)
                 },
                 onHoverChange: { hovering in
-                    hoveredTrackIndex = hovering ? index : nil
-                    hoveredTrackAlbumID = hovering ? album.id : nil
+                    if hovering {
+                        hoveredTrackIndex = index
+                        hoveredTrackAlbumID = album.id
+                    } else if hoveredTrackAlbumID == album.id && hoveredTrackIndex == index {
+                        hoveredTrackIndex = nil
+                        hoveredTrackAlbumID = nil
+                    }
                 }
             )
         )
@@ -2907,6 +2999,7 @@ struct PackDetailView: View {
             if let existing, fm.fileExists(atPath: existing.path) {
                 do { try fm.trashItem(at: existing, resultingItemURL: nil) }
                 catch { return "Could not remove cover: \(error.localizedDescription)" }
+                PackCardView.evictCover(at: existing)
             }
             return nil
         }
@@ -2922,6 +3015,8 @@ struct PackDetailView: View {
         } catch {
             return "Could not copy cover: \(error.localizedDescription)"
         }
+        if let existing { PackCardView.evictCover(at: existing) }
+        PackCardView.evictCover(at: dest)
         return nil
     }
 
@@ -3198,8 +3293,6 @@ private struct ArtistCircleCell: View {
                         color: isNowPlaying ? theme.dotActive.opacity(0.4) : (isHovering ? theme.dotActive.opacity(0.25) : .clear),
                         radius: isNowPlaying ? 10 : 8
                     )
-                    .scaleEffect(isHovering && !isLoading ? 1.05 : 1.0)
-                    .animation(reduceMotion ? .none : .snappy, value: isHovering)
                 Text(String(name.prefix(1)).uppercased())
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.dotActive)
@@ -3221,6 +3314,8 @@ private struct ArtistCircleCell: View {
                     .offset(y: 34)
                 }
             }
+            .scaleEffect(isHovering && !isLoading ? 1.05 : 1.0)
+            .animation(reduceMotion ? .none : .snappy, value: isHovering)
             .contentShape(Circle())
             .onHover { isHovering = $0 }
             Text(name)
@@ -3452,6 +3547,8 @@ private struct EditAlbumSheet: View {
     @State private var cover: URL?
     @State private var removeCover = false
     @State private var error: String?
+    @State private var existingImage: NSImage?
+    @State private var chosenImage: NSImage?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -3470,14 +3567,22 @@ private struct EditAlbumSheet: View {
         .frame(width: 460)
         .background(theme.appBackground.opacity(0.6))
         .background(.ultraThinMaterial)
-        .aeroGloss(radius: CardStyle.radius, opacity: 0.12)
-        .clipShape(RoundedRectangle(cornerRadius: CardStyle.radius))
-        .overlay(RoundedRectangle(cornerRadius: CardStyle.radius).stroke(.white.opacity(0.14), lineWidth: 1))
+        .aeroGloss(radius: 16, opacity: 0.12)
         .task {
             if title.isEmpty {
                 title = album.name
                 artist = album.artist ?? ""
             }
+        }
+        .task(id: album.coverURL) {
+            guard let url = album.coverURL else { existingImage = nil; return }
+            let img = await Task.detached(priority: .userInitiated) { NSImage(contentsOf: url) }.value
+            if !Task.isCancelled { existingImage = img }
+        }
+        .task(id: cover) {
+            guard let url = cover else { chosenImage = nil; return }
+            let img = await Task.detached(priority: .userInitiated) { NSImage(contentsOf: url) }.value
+            if !Task.isCancelled { chosenImage = img }
         }
     }
 
@@ -3612,16 +3717,6 @@ private struct EditAlbumSheet: View {
         }
     }
 
-    private var existingImage: NSImage? {
-        guard let url = album.coverURL else { return nil }
-        return NSImage(contentsOf: url)
-    }
-
-    private var chosenImage: NSImage? {
-        guard let cover else { return nil }
-        return NSImage(contentsOf: cover)
-    }
-
     private func pickCover() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
@@ -3700,9 +3795,7 @@ private struct EditSongSheet: View {
         .frame(width: 480)
         .background(theme.appBackground.opacity(0.6))
         .background(.ultraThinMaterial)
-        .aeroGloss(radius: CardStyle.radius, opacity: 0.12)
-        .clipShape(RoundedRectangle(cornerRadius: CardStyle.radius))
-        .overlay(RoundedRectangle(cornerRadius: CardStyle.radius).stroke(.white.opacity(0.14), lineWidth: 1))
+        .aeroGloss(radius: 16, opacity: 0.12)
         .onAppear {
             guard !loaded else { return }
             loaded = true
@@ -3809,6 +3902,9 @@ private struct AddSongsSheet: View {
         }
         .padding(20)
         .frame(width: 540, height: 500)
+        .background(theme.appBackground.opacity(0.6))
+        .background(.ultraThinMaterial)
+        .aeroGloss(radius: 16, opacity: 0.10)
         .task {
             if rows.isEmpty {
                 rows = files.map { SongRow(source: $0, fileName: $0.lastPathComponent) }

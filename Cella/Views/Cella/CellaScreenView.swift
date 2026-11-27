@@ -413,9 +413,7 @@ struct CellaScreenView: View {
 
     private var bottomBar: some View {
         GeometryReader { geo in
-            TimelineView(.animation) { _ in
-                ambientBar(availableWidth: geo.size.width)
-            }
+            ambientBar(availableWidth: geo.size.width)
         }
         .frame(height: 36)
     }
@@ -442,16 +440,19 @@ struct CellaScreenView: View {
                 Text(text)
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(theme.textPrimary)
+                    .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .background(Capsule().fill(theme.dotActive.opacity(0.22)))
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+                    .background(Capsule().fill(.white.opacity(0.16)))
+                    .aeroGloss(radius: 999, opacity: 0.08)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
                     .shadow(color: theme.dotActive.opacity(0.35), radius: 6)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .padding(.top, 10)
             }
         }
+        .allowsHitTesting(false)
         .animation(.snappy, value: viewModel?.introSkipBadge)
     }
 
@@ -505,12 +506,17 @@ struct CellaScreenView: View {
 
     @discardableResult
     private func handleScrollWheel(_ event: NSEvent) -> Bool {
-        guard let vm = viewModel else { return false }
-        // Only handle vertical scroll with meaningful delta
-        let raw = event.scrollingDeltaY
-        guard abs(raw) > 0.1 else { return false }
-        let newVolume = max(0, min(1, vm.currentVolume + Float(raw) * 0.001))
-        vm.setVolumeForScroll(newVolume)
+        guard let vm = viewModel, !vm.albumPickerVisible else { return false }
+        if event.phase == .ended || event.phase == .cancelled
+            || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+            vm.endVolumeScroll()
+            return false
+        }
+        let rawY = event.scrollingDeltaY
+        let rawX = event.scrollingDeltaX
+        // Ignore horizontal-dominant swipes and tiny sensor jitter.
+        guard abs(rawY) > 0.05, abs(rawY) * 1.15 >= abs(rawX) else { return false }
+        vm.adjustVolumeByScroll(deltaY: rawY, isPrecise: event.hasPreciseScrollingDeltas)
         return true
     }
 
@@ -757,6 +763,7 @@ struct CellaScreenView: View {
             // Hold fully visible briefly, then smoothly fade out orb while
             // continuing the sweep progress to complete the circle.
             try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.4)) {
                 breakOrbOpacity = 0.0
             }
@@ -766,6 +773,7 @@ struct CellaScreenView: View {
                 swipeProgress = 0.0
             }
             try? await Task.sleep(for: .seconds(0.5))
+            guard !Task.isCancelled else { return }
             swipeActive = false
             viewModel?.highlightLyricIndex = nil
             viewModel?.showLyricSwipe = false

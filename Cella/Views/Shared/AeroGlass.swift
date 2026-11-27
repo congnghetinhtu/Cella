@@ -21,6 +21,7 @@ enum AeroAqua {
 struct AeroButtonStyle: ButtonStyle {
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
     @State private var isPressed = false
     @State private var isHovering = false
 
@@ -53,11 +54,12 @@ struct AeroButtonStyle: ButtonStyle {
                 Capsule()
                     .stroke(.white.opacity(prominent ? 0.35 : 0.14), lineWidth: 1)
             )
-            .shadow(color: prominent ? theme.dotActive.opacity(0.3) : .clear, radius: 6)
-            .scaleEffect(configuration.isPressed ? 0.95 : (isHovering ? 1.03 : 1.0))
+            .shadow(color: (prominent && isEnabled) ? theme.dotActive.opacity(0.3) : .clear, radius: 6)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .scaleEffect(isEnabled ? (configuration.isPressed ? 0.95 : (isHovering ? 1.03 : 1.0)) : 1.0)
             .animation(reduceMotion ? .none : .snappy, value: configuration.isPressed)
             .animation(reduceMotion ? .none : .snappy, value: isHovering)
-            .onHover { isHovering = $0 }
+            .onHover { isHovering = isEnabled ? $0 : false }
     }
 }
 
@@ -65,6 +67,7 @@ struct AeroButtonStyle: ButtonStyle {
 /// hairline border. Idle shows theme text, recording fills red.
 struct AeroRecordButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
     var recording: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -91,8 +94,9 @@ struct AeroRecordButtonStyle: ButtonStyle {
                 Capsule()
                     .stroke(.white.opacity(recording ? 0.35 : 0.14), lineWidth: 1)
             )
-            .shadow(color: recording ? Color.red.opacity(0.4) : .clear, radius: 6)
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+            .shadow(color: (recording && isEnabled) ? Color.red.opacity(0.4) : .clear, radius: 6)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .scaleEffect(isEnabled && configuration.isPressed ? 0.95 : 1.0)
             .animation(reduceMotion ? .none : .snappy, value: configuration.isPressed)
             .animation(reduceMotion ? .none : .snappy, value: recording)
     }

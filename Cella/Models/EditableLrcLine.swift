@@ -7,9 +7,10 @@ struct EditableLrcLine: Identifiable {
     var isEditing: Bool = false
 
     var timestampString: String {
-        let minutes = Int(time) / 60
-        let seconds = Int(time) % 60
-        let fraction = Int((time - Double(Int(time))) * 100)
+        let totalCs = Int((max(0, time) * 100.0).rounded())
+        let minutes = totalCs / 6000
+        let seconds = (totalCs / 100) % 60
+        let fraction = totalCs % 100
         return String(format: "%02d:%02d.%02d", minutes, seconds, fraction)
     }
 

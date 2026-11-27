@@ -24,19 +24,21 @@ struct AudioConfig {
     /// Buffer size for real-time audio rendering.
     var bufferSize: AVAudioFrameCount = 4096
 
-    /// Default crossfade duration in seconds (~4–6 bars for unmistakable beat-matched groove lock).
-    var crossfadeDuration: Double = 10.0
+    /// Default crossfade duration in seconds (~4–6 bars for unhurried Apple AutoMix runway).
+    var crossfadeDuration: Double = 12.0
 
     /// Order the queue so every handoff starts where the previous track ends
     /// (a slight build is ideal, hard drops are penalised).
     var energyArcOrdering: Bool = true
 
-    /// Longer, softer crossfades (dreamy blends): +1 bar per blend,
-    /// gentler cuts on energy gaps.
+    /// Longer, softer crossfades (dreamy blends): generous bar-quantized runway,
+    /// velvety filter curves, zero rushed cuts.
     var dreamyBlends: Bool = true
 
     /// Maximum allowed BPM adjustment as a percentage (0.0–1.0).
-    var maxBpmAdjustment: Double = 0.15
+    /// ±10% stays clean on AVAudioUnitTimePitch (pitch=0) while keeping close-tempo
+    /// tracks rhythmically locked; larger gaps use a silky natural-tempo atmospheric wash.
+    var maxBpmAdjustment: Double = 0.10
 
     /// Number of concurrent analysis operations.
     var maxConcurrentAnalysis: Int = 3
@@ -59,11 +61,11 @@ struct AudioConfig {
     /// Compression threshold (linear amplitude).
     var compressionThreshold: Float = 0.85
 
-    /// Maximum gain boost in dB.
-    var maxGainBoostDB: Float = 6.0
+    /// Maximum gain boost in dB (gentle ±3 dB avoids sudden volume jumps / limiter pumping).
+    var maxGainBoostDB: Float = 3.0
 
     /// Maximum gain reduction in dB.
-    var maxGainReductionDB: Float = -10.0
+    var maxGainReductionDB: Float = -6.0
 
     /// Enable low-pass filter on outgoing track during crossfade.
     /// Smoothly rolls off highs as the outgoing fades, keeping midrange
@@ -88,27 +90,27 @@ struct AudioConfig {
 
     /// Minimum beat confidence (0–1) required on both tracks before engaging
     /// beat-sync time-stretching and phase-locked transitions.
-    var minBeatConfidenceForSync: Float = 0.35
+    var minBeatConfidenceForSync: Float = 0.40
 
     /// High-pass cutoff (Hz) used for clean Bass Swap between decks.
-    var bassSwapCutoffHz: Float = 240.0
+    var bassSwapCutoffHz: Float = 180.0
 
     /// Center frequency (Hz) for dynamic vocal mid-range ducking.
     var vocalDuckFreqHz: Float = 1800.0
 
     /// Maximum attenuation (dB) applied to the background deck's mid band
     /// when the priority deck has active vocals.
-    var vocalDuckMaxDB: Float = -5.5
+    var vocalDuckMaxDB: Float = -3.5
 
-    /// Peak wet/dry mix (0–100) for per-deck Echo-Out reverb tail on outgoing track.
-    var echoOutMaxWetMix: Float = 70.0
+    /// Peak wet/dry mix (0–100) for subtle airy Echo-Out halo on outgoing track.
+    var echoOutMaxWetMix: Float = 28.0
 
     /// Maximum wait time (seconds) before starting a manual skip blend.
     var manualSkipMaxWaitSeconds: Double = 1.5
 
-    /// Target duration range (seconds) for responsive manual skip blends.
-    var manualSkipMinDuration: Double = 3.0
-    var manualSkipMaxDuration: Double = 5.0
+    /// Target duration range (seconds) for silky manual skip blends.
+    var manualSkipMinDuration: Double = 5.5
+    var manualSkipMaxDuration: Double = 7.5
 
     /// Final mix peak limit (linear).
     var finalPeakLimit: Float = 0.95

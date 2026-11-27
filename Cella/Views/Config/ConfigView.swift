@@ -8,8 +8,8 @@ struct ConfigView: View {
     @State private var guidePage: Int? = 0
 
     private let cardRadius: CGFloat = CardStyle.radius
-    private let cardPadding: CGFloat = 40
-    private let gridSpacing: CGFloat = 28
+    private let cardPadding: CGFloat = CardStyle.padding
+    private let gridSpacing: CGFloat = 24
 
     private var cardBorder: some ShapeStyle {
         theme.textSecondary.opacity(CardStyle.borderOpacity)
@@ -27,19 +27,20 @@ struct ConfigView: View {
                 HStack(alignment: .top, spacing: gridSpacing) {
                     quickGuideCard
                         .frame(maxWidth: .infinity)
-                        .frame(height: 300, alignment: .top)
+                        .frame(minHeight: 300, alignment: .top)
                     aboutCard
                         .frame(maxWidth: .infinity)
-                        .frame(height: 300, alignment: .top)
+                        .frame(minHeight: 300, alignment: .top)
                 }
+                .fixedSize(horizontal: false, vertical: true)
 
                 if let error = viewModel.importError {
                     errorCard(error)
                         .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.97)))
                 }
             }
-            .padding(.horizontal, 96)
-            .padding(.vertical, 64)
+            .padding(.horizontal, 72)
+            .padding(.vertical, 48)
             .frame(maxWidth: .infinity)
             .animation(.smooth, value: viewModel.hasTracks)
             .animation(.smooth, value: viewModel.importError)
@@ -140,7 +141,7 @@ struct ConfigView: View {
         .scrollTargetBehavior(.paging)
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
-        .frame(height: 190)
+        .frame(minHeight: 168, maxHeight: .infinity)
         .overlay(alignment: .bottom) {
             HStack(spacing: 6) {
                 ForEach(0..<4, id: \.self) { index in
@@ -201,7 +202,8 @@ struct ConfigView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(theme.textSecondary)
                     .multilineTextAlignment(.leading)
-                    .lineLimit(2, reservesSpace: true)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, cardPadding)
@@ -339,22 +341,38 @@ struct ConfigView: View {
     // MARK: - Error Card
 
     private func errorCard(_ error: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 14))
-                .foregroundStyle(.red)
+                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
             Text(error)
-                .font(.system(size: 12))
-                .foregroundStyle(.red)
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(theme.textPrimary)
                 .lineLimit(3)
+            Spacer(minLength: 8)
+            Button {
+                withAnimation(.snappy) {
+                    viewModel.importError = nil
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.textSecondary)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss error")
         }
-        .padding(cardPadding)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.screenBackground)
+        .background(RoundedRectangle(cornerRadius: cardRadius).fill(.ultraThinMaterial))
+        .background(RoundedRectangle(cornerRadius: cardRadius).fill(Color.red.opacity(0.18)))
+        .aeroGloss(radius: cardRadius, opacity: 0.10)
         .clipShape(RoundedRectangle(cornerRadius: cardRadius))
         .overlay(
             RoundedRectangle(cornerRadius: cardRadius)
-                .stroke(cardBorder, lineWidth: 1)
+                .strokeBorder(Color.red.opacity(0.38), lineWidth: 1)
         )
     }
 }

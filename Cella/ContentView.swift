@@ -310,6 +310,37 @@ struct ContentView: View {
                     break
                 }
             }
+            // Pending LRC → Clarc conversion confirmation pill:
+            // Return / Enter confirms conversion; Esc dismisses without modifying the .lrc file.
+            if viewModel.pendingLrcConversion != nil,
+               viewModel.pendingLrcQueue.isEmpty,
+               !showCommandPalette,
+               !showClusterGuide,
+               !showClarcGuide,
+               detailPack == nil,
+               selectedTab != .enhancedLRC,
+               !(NSApp.keyWindow?.firstResponder is NSTextView) {
+                if event.keyCode == 36 || event.keyCode == 76 { // Return / Numpad Enter
+                    if !event.isARepeat {
+                        DispatchQueue.main.async {
+                            withAnimation(.snappy) {
+                                viewModel.confirmPendingLrcConversion()
+                            }
+                        }
+                    }
+                    return nil
+                }
+                if event.keyCode == 53 { // Escape
+                    if !event.isARepeat {
+                        DispatchQueue.main.async {
+                            withAnimation(.snappy) {
+                                viewModel.cancelPendingLrcConversion()
+                            }
+                        }
+                    }
+                    return nil
+                }
+            }
             guard event.charactersIgnoringModifiers == "/" else { return event }
             if event.isARepeat { return nil }
             if selectedTab == .enhancedLRC {
@@ -380,25 +411,33 @@ struct ContentView: View {
 
     // MARK: - Body
 
-    /// Bottom toast for app-wide .lrc drops.
+    /// Bottom toast for app-wide .lrc/.clarc drops (anchored at bottom edge,
+    /// crystal-clear transparent glass matching NowPlayingBar & AlbumPill).
     private var dropToast: some View {
-        Group {
+        VStack {
+            Spacer()
             if let notice = viewModel.dropNotice {
                 HStack(spacing: 6) {
                     Image(systemName: "text.badge.checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.dotActive)
                     Text(notice)
                         .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
                 }
-                .foregroundStyle(theme.textPrimary)
+                .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(Capsule().fill(.ultraThinMaterial))
-                .background(Capsule().fill(theme.dotActive.opacity(0.18)))
+                .background(Capsule().fill(.white.opacity(0.16)))
+                .aeroGloss(radius: 999, opacity: 0.08)
+                .clipShape(Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
                 .padding(.bottom, 24)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .allowsHitTesting(false)
     }
 
     var body: some View {
@@ -579,8 +618,35 @@ struct ContentView: View {
                 ))
             }
 
-            // Dropped-lyric toast (app-wide .lrc drops).
+            // Dropped-lyric toast (app-wide .lrc/.clarc drops).
             dropToast
+
+            // On Cella tab, the LRC → Clarc confirmation pill lives directly
+            // underneath NowPlayingBar. When dropped from Cluster / Config tabs,
+            // surface the exact same pill at the bottom of the window so Return
+            // confirmation is still visible and immediate.
+            if selectedTab != .cella && selectedTab != .enhancedLRC,
+               let pending = viewModel.pendingLrcConversion {
+                VStack {
+                    Spacer()
+                    LrcToClarcConfirmPill(
+                        pending: pending,
+                        queueCount: viewModel.pendingLrcConversions.count,
+                        onConfirm: {
+                            withAnimation(.snappy) {
+                                viewModel.confirmPendingLrcConversion()
+                            }
+                        },
+                        onCancel: {
+                            withAnimation(.snappy) {
+                                viewModel.cancelPendingLrcConversion()
+                            }
+                        }
+                    )
+                    .padding(.bottom, 24)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .onDrop(of: [.fileURL], delegate: LrcDropDelegate(
             viewModel: viewModel,
@@ -602,6 +668,7 @@ struct ContentView: View {
         .animation(.smooth, value: selectedTab)
         .animation(.snappy, value: showCommandPalette)
         .animation(.snappy, value: viewModel.dropNotice)
+        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: viewModel.pendingLrcConversion?.id)
         .environment(\.theme, theme)
         .preferredColorScheme(preferredScheme)
         .focusable()
@@ -749,6 +816,10 @@ struct ContentView: View {
             guard note.object as? Bool == true else { return }
             withAnimation(.snappy) { showClarcGuide = true }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .clarcLyricsSaved)) { _ in
+            // Immediately refresh Tab Cella lyrics when Clarc saves an edited .clarc file.
+            viewModel.reloadCurrentLyrics()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .clusterFolderVeil)) { note in
             // note.object is the opened pack path, or nil on close.
             withAnimation(.snappy) { clusterFolderVeil = note.object != nil }
@@ -806,8 +877,27 @@ struct ContentView: View {
                 viewModel.fadeOutForEditor()
             }
         }
+        .onChange(of: viewModel.pendingLrcConversion?.id) { _, newID in
+            guard newID != nil, let pending = viewModel.pendingLrcConversion else { return }
+            // Dropping a .lrc from Finder leaves Finder focused; bring Cella's
+            // window forward so pressing Return (Enter) confirms immediately.
+            // For the 5-second passive legacy-LRC upgrade prompt, never steal focus
+            // if the user is working in another app.
+            if !pending.isUpgrade {
+                NSApp.activate(ignoringOtherApps: true)
+                if let mainWindow = NSApp.windows.first(where: { $0.isVisible && !$0.isSheet && $0.canBecomeKey }) {
+                    mainWindow.makeKeyAndOrderFront(nil)
+                }
+                if selectedTab != .enhancedLRC && !(NSApp.keyWindow?.firstResponder is NSTextView) {
+                    isFocused = true
+                }
+            }
+        }
         .onTapGesture {
-            isFocused = true
+            // Never steal focus from TextFields inside Clarc or active text editors.
+            if selectedTab != .enhancedLRC && !(NSApp.keyWindow?.firstResponder is NSTextView) {
+                isFocused = true
+            }
         }
     }
 }

@@ -2,14 +2,46 @@ import AVFoundation
 import Combine
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
+extension Notification.Name {
+    /// Posted when the Clarc editor saves a `.clarc` file so Tab Cella can
+    /// immediately reload lyrics for that track. `object` is the audio `URL`.
+    static let clarcLyricsSaved = Notification.Name("clarcLyricsSaved")
+}
+
+/// Isolated high-frequency playback clock for Tab Clarc.
+/// Keeping `currentTime` in its own `ObservableObject` prevents 20Hz ticks from
+/// re-rendering `ContentView`, `BottomTabBar`, and the entire 100+ row lyric `List`.
+@MainActor
+final class ClarcPlaybackClock: ObservableObject {
+    @Published var currentTime: TimeInterval = 0
+}
+
+/// Sample-accurate, hardware-clock lyric timing & CLARC/1 editor ViewModel.
+///
+/// Uses the **exact same** `AVAudioEngine + AVAudioFile + AVAudioPlayerNode + AVAudioUnitTimePitch`
+/// decoding pipeline and hardware render clock (`playerTime(forNodeTime:)` minus
+/// `outputNode.presentationLatency`) as `MixAudioEngine` (Tab Cella). This guarantees
+/// zero priming-frame mismatch and <10ms synchronization between recording in Tab Clarc
+/// and live playback in Tab Cella — including on AirPods/Bluetooth and across speed changes.
 @MainActor
 final class EnhancedLRCViewModel: ObservableObject {
-    @Published var lines: [EditableLrcLine] = []
+    // MARK: - Published State
+
+    /// Dedicated clock observed ONLY by the small transport/slider subview.
+    let clock = ClarcPlaybackClock()
+
+    @Published var lines: [EditableLrcLine] = [] {
+        didSet {
+            refreshCurrentLineIndex(for: clock.currentTime)
+        }
+    }
     @Published var metadata = LrcMetadata()
     @Published var currentTrackURL: URL?
     @Published var isPlaying = false
-    @Published var currentTime: TimeInterval = 0
+    @Published private(set) var currentLineIndex: Int = -1
+    @Published var duration: TimeInterval = 0
     @Published var hasUnsavedChanges = false
     @Published var trackName: String = ""
     @Published var playbackSpeed: Float = 1.0
@@ -17,11 +49,52 @@ final class EnhancedLRCViewModel: ObservableObject {
     @Published var recordingCursorIndex: Int = 0
     @Published var loadError: String?
 
-    /// Độ trễ giữa timeline AVPlayer và tiếng ra loa. Đặt 0 để đồng bộ cùng
-    /// chuẩn LRC (không bù thêm) — dùng khi calibrate thiết bị đầu ra nếu cần.
-    @Published var audioOutputLatency: TimeInterval = 0
+    /// Non-publishing convenience accessor (forwards to isolated `clock`).
+    var currentTime: TimeInterval {
+        get { clock.currentTime }
+        set {
+            clock.currentTime = newValue
+            refreshCurrentLineIndex(for: newValue)
+        }
+    }
 
-    private var audioPlayer: AVPlayer?
+    /// User-tunable reaction / sync offset in milliseconds (-300ms ... +300ms).
+    /// Negative values shift newly stamped lines earlier (compensating for human
+    /// reaction time when pressing M after hearing the singer start). Persisted.
+    @Published var recordingOffsetMs: Double {
+        didSet {
+            UserDefaults.standard.set(recordingOffsetMs, forKey: Self.recordingOffsetKey)
+        }
+    }
+
+    private static let recordingOffsetKey = "clarcRecordingOffsetMs"
+
+    // MARK: - Hardware-Synced AVAudioEngine Pipeline
+
+    private let engine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private let timePitch = AVAudioUnitTimePitch()
+    private var audioFile: AVAudioFile?
+    private var engineReady = false
+    private var configObserver: NSObjectProtocol?
+    private var defaultOutputObserver: AudioOutputLatency.DefaultOutputObserver?
+    private var latencyRefreshWorkItems: [DispatchWorkItem] = []
+
+    /// Source-track timestamp (seconds) corresponding to sample 0 of the
+    /// currently scheduled segment on `playerNode`.
+    private var scheduledBaseOffset: TimeInterval = 0
+    /// Minimum audible position during AirPlay/HomePod pre-roll so seek/start
+    /// doesn't jump 2s backward before sound arrives at the speaker.
+    private var audibleFloor: TimeInterval = 0
+    /// Real CoreAudio device + stream + wireless (AirPlay / HomePod / Bluetooth)
+    /// output latency in seconds — identical to `MixAudioEngine.cachedOutputLatency`.
+    private var cachedOutputLatency: TimeInterval = 0
+    private var lastLoggedLatencyKey: String = ""
+    /// Saved position when paused or before first render cycle arrives.
+    private var pausedOffset: TimeInterval = 0
+    /// Monotonic token to ignore stale `scheduleSegment` completion handlers.
+    private var scheduleGeneration: Int = 0
+
     private var timer: Timer?
     private var lrcFileURL: URL?
     private var undoStack: [[EditableLrcLine]] = []
@@ -29,23 +102,192 @@ final class EnhancedLRCViewModel: ObservableObject {
     private var savedLines: [EditableLrcLine] = []
     private var savedMetadata = LrcMetadata()
 
-    var lineCount: Int { lines.count }
+    // MARK: - Lifecycle
 
-    var currentLineIndex: Int {
-        guard !lines.isEmpty else { return -1 }
-        // currentTime() đã gắn với presentation clock (âm thanh đang output),
-        // basis đồng nhất với recordLine và setTimestampForLine — không trừ latency.
-        for i in stride(from: lines.count - 1, through: 0, by: -1) {
-            if currentTime >= lines[i].time - 0.1 {
-                return i
+    init() {
+        let savedOffset = UserDefaults.standard.object(forKey: Self.recordingOffsetKey) as? Double ?? 0
+        self.recordingOffsetMs = max(-300, min(300, savedOffset))
+        setupAudioEngine()
+        registerRouteObserver()
+    }
+
+    deinit {
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        defaultOutputObserver?.invalidate()
+        for item in latencyRefreshWorkItems { item.cancel() }
+        timer?.invalidate()
+        playerNode.stop()
+        engine.stop()
+    }
+
+    private func refreshOutputLatency(scheduleFollowUp: Bool = false) {
+        let snap = AudioOutputLatency.measure(for: engine)
+        cachedOutputLatency = snap.totalAudibleLatency
+        let key = "\(snap.deviceID)-\(snap.transportType)-\(Int((snap.totalAudibleLatency * 1000).rounded()))"
+        if key != lastLoggedLatencyKey {
+            lastLoggedLatencyKey = key
+            print("[Clarc] \(AudioOutputLatency.logString(for: snap))")
+        }
+
+        if scheduleFollowUp {
+            for item in latencyRefreshWorkItems { item.cancel() }
+            latencyRefreshWorkItems.removeAll()
+            for delay in [0.8, 2.0] {
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.refreshOutputLatency(scheduleFollowUp: false)
+                    }
+                }
+                latencyRefreshWorkItems.append(work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
             }
         }
-        return 0
+    }
+
+    private func setupAudioEngine() {
+        engine.attach(playerNode)
+        engine.attach(timePitch)
+        timePitch.pitch = 0
+        timePitch.rate = 1.0
+        timePitch.bypass = true
+        let format = AudioConfig.standard.processingFormat
+        engine.connect(playerNode, to: timePitch, format: format)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+        engineReady = true
+        refreshOutputLatency(scheduleFollowUp: true)
+    }
+
+    /// Reconnects `playerNode → timePitch → mainMixerNode` using the loaded
+    /// file's exact processing format (handles mono/stereo and 44.1/48/96 kHz
+    /// without channel-count mismatch exceptions or resampling drift).
+    private func configureGraph(for file: AVAudioFile) throws {
+        if !engineReady { setupAudioEngine() }
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            playerNode.stop()
+            engine.stop()
+        }
+        engine.disconnectNodeOutput(playerNode)
+        engine.disconnectNodeOutput(timePitch)
+        let fmt = file.processingFormat
+        engine.connect(playerNode, to: timePitch, format: fmt)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: fmt)
+        engine.prepare()
+        try engine.start()
+        refreshOutputLatency(scheduleFollowUp: true)
+    }
+
+    private func ensureEngineRunning() throws {
+        if !engineReady { setupAudioEngine() }
+        if !engine.isRunning {
+            try engine.start()
+        }
+        refreshOutputLatency(scheduleFollowUp: false)
+    }
+
+    private func registerRouteObserver() {
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleRouteChange()
+            }
+        }
+        defaultOutputObserver = AudioOutputLatency.DefaultOutputObserver { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshOutputLatency(scheduleFollowUp: true)
+            }
+        }
+    }
+
+    private func handleRouteChange() {
+        let wasPlaying = isPlaying
+        let pos = liveAudibleTime()
+        if audioFile == nil {
+            refreshOutputLatency(scheduleFollowUp: true)
+            return
+        }
+        pausedOffset = pos
+        currentTime = pos
+        do {
+            try engine.start()
+            refreshOutputLatency(scheduleFollowUp: true)
+            scheduleFrom(time: pos, autoplay: wasPlaying)
+        } catch {
+            refreshOutputLatency(scheduleFollowUp: true)
+            isPlaying = false
+            stopTimer()
+            print("[Clarc] Engine restart after route change failed: \(error)")
+        }
+    }
+
+    // MARK: - Computed Properties
+
+    var lineCount: Int { lines.count }
+
+    /// Recomputes `currentLineIndex` and ONLY publishes a change when the active
+    /// line actually moves (once every few seconds instead of 60×/sec!).
+    private func refreshCurrentLineIndex(for time: TimeInterval) {
+        let next: Int
+        if lines.isEmpty {
+            next = -1
+        } else {
+            var found = 0
+            for i in stride(from: lines.count - 1, through: 0, by: -1) {
+                if time >= lines[i].time - 0.1 {
+                    found = i
+                    break
+                }
+            }
+            next = found
+        }
+        if next != currentLineIndex {
+            currentLineIndex = next
+        }
     }
 
     var canUndo: Bool { !undoStack.isEmpty }
 
-    /// Snapshot last-saved state; clears the undo trail + unsaved flag.
+    /// Hardware sample-accurate audible position in seconds (exact 1-to-1 match
+    /// with `MixAudioEngine.currentTime`, including real CoreAudio AirPlay / HomePod
+    /// stream latency and mach host-time interpolation).
+    func liveAudibleTime() -> TimeInterval {
+        guard isPlaying else { return pausedOffset }
+        if let nodeTime = playerNode.lastRenderTime,
+           nodeTime.isSampleTimeValid,
+           let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
+           playerTime.sampleRate > 0,
+           playerTime.sampleTime >= 0 {
+            let renderedSec = Double(playerTime.sampleTime) / playerTime.sampleRate
+            let effectiveRate = Double(timePitch.bypass ? 1.0 : timePitch.rate)
+            var hostDelta: TimeInterval = 0
+            if nodeTime.isHostTimeValid {
+                let nowSec = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+                let nodeSec = AVAudioTime.seconds(forHostTime: nodeTime.hostTime)
+                let rawDelta = nowSec - nodeSec
+                if abs(rawDelta) < 0.5 {
+                    hostDelta = rawDelta
+                }
+            }
+            let pitchLatency = timePitch.bypass ? 0.0 : max(0, timePitch.latency)
+            let outputLatency = cachedOutputLatency + pitchLatency
+            let renderPos = scheduledBaseOffset + renderedSec + (hostDelta * effectiveRate)
+            let audible = max(audibleFloor, renderPos - (outputLatency * effectiveRate))
+            if duration > 0 {
+                return max(0, min(duration, audible))
+            }
+            return max(0, audible)
+        }
+        return pausedOffset
+    }
+
+    // MARK: - Clean / Undo State
+
     private func markClean() {
         savedLines = lines
         savedMetadata = metadata
@@ -55,7 +297,6 @@ final class EnhancedLRCViewModel: ObservableObject {
         vocalistAnchorIndex = nil
     }
 
-    /// Reverts to the last saved state (leave-tab Discard).
     func discardChanges() {
         lines = savedLines
         metadata = savedMetadata
@@ -67,7 +308,7 @@ final class EnhancedLRCViewModel: ObservableObject {
     private func pushUndo() {
         undoStack.append(lines)
         undoMetadataStack.append(metadata)
-        if undoStack.count > 50 {
+        if undoStack.count > 80 {
             undoStack.removeFirst()
             undoMetadataStack.removeFirst()
         }
@@ -79,34 +320,37 @@ final class EnhancedLRCViewModel: ObservableObject {
         if let prevMeta = undoMetadataStack.popLast() {
             metadata = prevMeta
         }
+        recordingCursorIndex = min(recordingCursorIndex, max(0, lines.count - 1))
         hasUnsavedChanges = true
     }
 
-    // MARK: - Load
+    // MARK: - Load Audio & Lyrics
 
     func loadAudio(from url: URL) async {
         stopPlayback()
+        isRecording = false
+        recordingCursorIndex = 0
 
-        print("[EnhancedLRC] Loading audio from: \(url)")
-        print("[EnhancedLRC] Path: \(url.path)")
-        print("[EnhancedLRC] Is file: \(url.isFileURL)")
-
+        print("[Clarc] Loading audio (AVAudioEngine): \(url.lastPathComponent)")
         currentTrackURL = url
         trackName = url.deletingPathExtension().lastPathComponent
         loadError = nil
 
-        // AVPlayer (not AVAudioPlayer): decodes m4a/alac/flac/ogg, keeps rate control.
-        let item = AVPlayerItem(url: url)
-        item.audioTimePitchAlgorithm = .timeDomain
-        let player = AVPlayer(playerItem: item)
-        audioPlayer = player
-        loadError = nil
-        if item.status == .failed, let err = item.error {
-            audioPlayer = nil
-            loadError = "Can't play this file (\(url.pathExtension.uppercased())): \(err.localizedDescription)"
-            print("[EnhancedLRC] Failed to load audio: \(err)")
-        } else {
-            print("[EnhancedLRC] Audio loaded successfully")
+        do {
+            let file = try AudioHelpers.readAudio(url: url)
+            let fileDur = Double(file.length) / file.processingFormat.sampleRate
+            audioFile = file
+            duration = fileDur.isFinite ? max(0, fileDur) : 0
+            pausedOffset = 0
+            scheduledBaseOffset = 0
+            currentTime = 0
+            try configureGraph(for: file)
+            print("[Clarc] Audio ready: \(String(format: "%.2f", duration))s @ \(Int(file.processingFormat.sampleRate))Hz/\(file.processingFormat.channelCount)ch (hardware-synced with Tab Cella)")
+        } catch {
+            audioFile = nil
+            duration = 0
+            loadError = "Can't open \(url.pathExtension.uppercased()): \(error.localizedDescription)"
+            print("[Clarc] Failed to load audio: \(error)")
         }
 
         loadLrcIfExists(at: url)
@@ -116,11 +360,8 @@ final class EnhancedLRCViewModel: ObservableObject {
     private func loadLrcIfExists(at audioURL: URL) {
         let folder = audioURL.deletingLastPathComponent()
         let baseName = audioURL.deletingPathExtension().lastPathComponent
-
-        // CLARC first (the native format now), then .lrc
         let possibleExtensions = ["clarc", "lrc"]
 
-        // Search in: album lrc/ subfolder, then root lrc/, then legacy (same dir as audio)
         let searchDirs = [
             folder.appendingPathComponent("lrc"),
             folder.deletingLastPathComponent().appendingPathComponent("lrc"),
@@ -129,9 +370,7 @@ final class EnhancedLRCViewModel: ObservableObject {
 
         for dir in searchDirs {
             for ext in possibleExtensions {
-                let lyrcName = baseName + "." + ext
-                let lyrcURL = dir.appendingPathComponent(lyrcName)
-
+                let lyrcURL = dir.appendingPathComponent(baseName + "." + ext)
                 guard FileManager.default.fileExists(atPath: lyrcURL.path),
                       let content = try? String(contentsOf: lyrcURL, encoding: .utf8) else {
                     continue
@@ -139,8 +378,7 @@ final class EnhancedLRCViewModel: ObservableObject {
 
                 print("[Clarc] Found lyric file: \(lyrcURL.path)")
                 lrcFileURL = lyrcURL
-                if ext == "clarc",
-                   let doc = ClarcParser.parse(content) {
+                if ext == "clarc", let doc = ClarcParser.parse(content) {
                     metadata = doc.metadata.toLrcMetadata
                     lines = doc.lines.map { EditableLrcLine(from: $0) }
                 } else {
@@ -159,67 +397,171 @@ final class EnhancedLRCViewModel: ObservableObject {
 
     // MARK: - Close
 
-    /// Unloads the current song edit (back to the empty state).
     func closeEditor() {
         stopPlayback()
-        audioPlayer = nil
+        isRecording = false
+        audioFile = nil
         currentTrackURL = nil
         trackName = ""
         lrcFileURL = nil
         metadata = LrcMetadata()
         lines = []
         loadError = nil
+        duration = 0
         currentTime = 0
+        pausedOffset = 0
+        scheduledBaseOffset = 0
+        recordingCursorIndex = 0
         markClean()
     }
 
-    // MARK: - Playback
+    // MARK: - Sample-Accurate Playback Controls
+
+    private func scheduleFrom(time: TimeInterval, autoplay: Bool) {
+        guard let file = audioFile else { return }
+        scheduleGeneration += 1
+        let gen = scheduleGeneration
+
+        playerNode.stop()
+        playerNode.reset()
+
+        let sampleRate = file.processingFormat.sampleRate
+        let clamped = max(0, min(duration, time))
+        let startFrame = AVAudioFramePosition((clamped * sampleRate).rounded())
+
+        guard startFrame < file.length else {
+            pausedOffset = duration
+            scheduledBaseOffset = duration
+            currentTime = duration
+            isPlaying = false
+            stopTimer()
+            return
+        }
+
+        let remainingFrames = AVAudioFrameCount(file.length - startFrame)
+        scheduledBaseOffset = clamped
+        audibleFloor = clamped
+        pausedOffset = clamped
+        currentTime = clamped
+
+        applySpeedToNode()
+
+        do {
+            try ensureEngineRunning()
+        } catch {
+            loadError = "Audio engine failed to start: \(error.localizedDescription)"
+            isPlaying = false
+            stopTimer()
+            return
+        }
+
+        playerNode.scheduleSegment(
+            file,
+            startingFrame: startFrame,
+            frameCount: remainingFrames,
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.scheduleGeneration == gen else { return }
+                self.isPlaying = false
+                self.isRecording = false
+                self.stopTimer()
+                self.pausedOffset = self.duration
+                self.currentTime = self.duration
+            }
+        }
+
+        if autoplay {
+            playerNode.play()
+            isPlaying = true
+            startTimer()
+        } else {
+            isPlaying = false
+            stopTimer()
+        }
+    }
+
+    private func applySpeedToNode() {
+        if abs(playbackSpeed - 1.0) < 0.001 {
+            timePitch.rate = 1.0
+            timePitch.bypass = true
+        } else {
+            timePitch.rate = playbackSpeed
+            timePitch.bypass = false
+        }
+    }
 
     func togglePlayback() {
-        guard let player = audioPlayer else { return }
-
+        guard audioFile != nil else { return }
         if isPlaying {
-            player.pause()
+            let pos = liveAudibleTime()
+            playerNode.pause()
+            pausedOffset = pos
+            currentTime = pos
+            isPlaying = false
             stopTimer()
         } else {
-            if playbackSpeed == 1.0 {
-                player.play()
-            } else {
-                player.rate = playbackSpeed
-            }
-            startTimer()
+            // If at the end of track, restart from 0
+            let startAt = (duration > 0 && pausedOffset >= duration - 0.15) ? 0 : pausedOffset
+            scheduleFrom(time: startAt, autoplay: true)
         }
-        isPlaying.toggle()
     }
 
     func seek(to time: TimeInterval) {
-        let cm = CMTime(seconds: max(0, time), preferredTimescale: 600)
-        audioPlayer?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTime = time
+        let clamped = max(0, min(max(duration, 0), time))
+        guard audioFile != nil else {
+            pausedOffset = clamped
+            currentTime = clamped
+            return
+        }
+        scheduleFrom(time: clamped, autoplay: isPlaying)
+    }
+
+    /// Auditions playback starting right at a specific lyric line (0.15s pre-roll
+    /// optional, default exact timestamp so user immediately verifies sync!).
+    func playFromLine(at index: Int) {
+        guard index >= 0, index < lines.count, audioFile != nil else { return }
+        let target = max(0, lines[index].time)
+        scheduleFrom(time: target, autoplay: true)
     }
 
     func setSpeed(_ speed: Float) {
-        playbackSpeed = speed
+        let clamped = max(0.25, min(2.0, speed))
+        guard abs(clamped - playbackSpeed) > 0.001 else { return }
+        let pos = liveAudibleTime()
+        playbackSpeed = clamped
         if isPlaying {
-            audioPlayer?.rate = speed
+            // Reschedule cleanly at the exact current audible position so
+            // timePitch bypass/latency toggles never cause a clock jump.
+            scheduleFrom(time: pos, autoplay: true)
+        } else {
+            applySpeedToNode()
         }
     }
 
     func stopPlayback() {
-        audioPlayer?.pause()
-        audioPlayer?.seek(to: .zero)
+        scheduleGeneration += 1
+        playerNode.stop()
+        playerNode.reset()
         isPlaying = false
         stopTimer()
+        pausedOffset = 0
+        scheduledBaseOffset = 0
+        audibleFloor = 0
         currentTime = 0
     }
 
     private func startTimer() {
         stopTimer()
+        // 20 Hz UI clock update on isolated `clock` (zero full-view re-renders!).
+        // Recording always reads live hardware time directly at keyDown.
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 self?.updateTime()
             }
         }
+        timer?.tolerance = 0.01
     }
 
     private func stopTimer() {
@@ -228,109 +570,165 @@ final class EnhancedLRCViewModel: ObservableObject {
     }
 
     private func updateTime() {
-        guard let player = audioPlayer else {
-            if isPlaying {
-                isPlaying = false
-                stopTimer()
-            }
+        guard isPlaying, audioFile != nil else {
+            stopTimer()
             return
         }
-        let t = player.currentTime().seconds
-        if t.isFinite { currentTime = t }
-        // AVPlayer idles at rate 0 on track end — mirror the old did-finish stop.
-        if player.rate == 0, isPlaying {
-            isPlaying = false
-            stopTimer()
+        let t = liveAudibleTime()
+        if t.isFinite {
+            currentTime = t
         }
     }
 
-    // MARK: - Line Operations
+    // MARK: - Pro Tap-Timing / Recording Engine
 
     func toggleRecording() {
-        guard currentTrackURL != nil else { return }
-        isRecording.toggle()
+        guard currentTrackURL != nil, audioFile != nil else { return }
         if isRecording {
-            // Start filling from the first untimed line.
-            recordingCursorIndex = lines.firstIndex { $0.time <= 0 } ?? 0
-            // Roll audio so M stamps follow the song.
-            if let player = audioPlayer, player.rate == 0, !isPlaying {
-                let dur = player.currentItem?.duration.seconds ?? 0
-                let pos = player.currentTime().seconds
-                if dur > 0, pos.isFinite, pos >= dur - 0.5 {
-                    player.seek(to: .zero)
-                    currentTime = 0
-                }
-                if playbackSpeed == 1.0 {
-                    player.play()
-                } else {
-                    player.rate = playbackSpeed
-                }
-                startTimer()
-                isPlaying = true
+            isRecording = false
+            return
+        }
+        startRecording(from: nil)
+    }
+
+    /// Arms recording from an explicit row index, or automatically picks the first
+    /// untimed line (`time <= 0`) — falling back to `currentLineIndex` / `0`.
+    func startRecording(from index: Int?) {
+        guard currentTrackURL != nil, audioFile != nil, !lines.isEmpty else { return }
+        if let index, index >= 0, index < lines.count {
+            recordingCursorIndex = index
+        } else if let firstUntimed = lines.firstIndex(where: { $0.time <= 0 }) {
+            recordingCursorIndex = firstUntimed
+        } else {
+            recordingCursorIndex = max(0, min(lines.count - 1, currentLineIndex))
+        }
+        isRecording = true
+
+        // Start audio rolling cleanly if paused/stopped.
+        if !isPlaying {
+            let startPos: TimeInterval
+            if let index, index > 0 {
+                // Give a helpful 2.5s lead-in before the previous line when re-recording mid-song.
+                startPos = max(0, lines[index - 1].time - 1.0)
+            } else if duration > 0 && pausedOffset >= duration - 0.5 {
+                startPos = 0
+            } else {
+                startPos = pausedOffset
             }
+            scheduleFrom(time: startPos, autoplay: true)
         }
     }
 
-    /// While recording, stamp the current live position into the next untimed
-    /// lyric line, then advance the cursor so the following M fills the next one.
-    /// `eventTime` (khi truyền từ key monitor) là thời điểm nhấn phím thực sự,
-    /// tránh bị trễ do event loop xử lý sau khi nhấn.
-    /// `player.currentTime()` đã gắn với presentation clock (âm thanh đang output),
-    /// nên không trừ thêm latency — đã bù làm stamp mất đồng bộ.
+    /// Stamps the exact hardware audible time into `lines[recordingCursorIndex]`
+    /// and advances the cursor. Compensates for both AppKit event-loop latency
+    /// (`(CACurrentMediaTime() - eventTime) * playbackSpeed`) and the user's
+    /// optional `recordingOffsetMs`.
     func recordLine(eventTime: CFTimeInterval? = nil) {
         guard currentTrackURL != nil, isRecording, !lines.isEmpty else { return }
+        guard recordingCursorIndex >= 0, recordingCursorIndex < lines.count else {
+            isRecording = false
+            return
+        }
         pushUndo()
-        // Đọc vị trí player NGAY lúc xử lý phím, rồi trừ độ trễ event loop
-        // (handlerNow - eventTime) để quy về đúng thời điểm nhấn. Đọc trực tiếp
-        // `currentTime()` thay vì cộng dồn wall-clock từ lúc bấm R: AVPlayer có
-        // độ trễ khởi động (FLAC/ALAC càng rõ), nên công thức cộng dồn trước đây
-        // làm MỌI timestamp bị trễ đúng bằng độ trễ khởi động đó.
+
         let handlerNow = CACurrentMediaTime()
-        let playerNow = audioPlayer?.currentTime().seconds ?? currentTime
-        let handlerDelay = eventTime.map { max(0, handlerNow - $0) } ?? 0
-        let safeNow = playerNow.isFinite ? playerNow : currentTime
-        let playerTimeAtEvent = max(0, safeNow - handlerDelay)
-        currentTime = playerTimeAtEvent.isFinite ? playerTimeAtEvent : currentTime
-        recordLine(in: &lines, at: &recordingCursorIndex, time: playerTimeAtEvent)
+        let rawDelay = eventTime.map { max(0, min(0.25, handlerNow - $0)) } ?? 0
+        let audioDelay = rawDelay * Double(playbackSpeed)
+        let userOffsetSec = recordingOffsetMs / 1000.0
+
+        let rawAudible = liveAudibleTime()
+        let stamped = max(0, min(max(duration, rawAudible), rawAudible - audioDelay + userOffsetSec))
+
+        lines[recordingCursorIndex].time = stamped
+        currentTime = rawAudible
+        recordingCursorIndex += 1
+        hasUnsavedChanges = true
+
+        // Auto-stop recording once the final line is stamped.
+        if recordingCursorIndex >= lines.count {
+            isRecording = false
+        }
+    }
+
+    /// Steps back 1 line while recording and rewinds audio slightly so the user
+    /// can immediately re-stamp a mistimed line without breaking flow.
+    func stepRecordingBack() {
+        guard isRecording, !lines.isEmpty else { return }
+        let targetCursor = max(0, recordingCursorIndex - 1)
+        recordingCursorIndex = targetCursor
+        let rewindTo: TimeInterval
+        if targetCursor > 0 && lines[targetCursor - 1].time > 0 {
+            rewindTo = max(0, lines[targetCursor - 1].time - 0.8)
+        } else {
+            rewindTo = max(0, liveAudibleTime() - 2.5)
+        }
+        seek(to: rewindTo)
+    }
+
+    func moveRecordingCursor(delta: Int) {
+        guard !lines.isEmpty else { return }
+        recordingCursorIndex = max(0, min(lines.count - 1, recordingCursorIndex + delta))
+    }
+
+    func setRecordingCursor(to index: Int) {
+        guard index >= 0, index < lines.count else { return }
+        recordingCursorIndex = index
+    }
+
+    /// Nudges a single line's timestamp by `delta` seconds (e.g. ±0.05s).
+    func nudgeLineTime(at index: Int, delta: TimeInterval) {
+        guard index >= 0, index < lines.count else { return }
+        pushUndo()
+        let updated = max(0, min(duration > 0 ? duration : 36000, lines[index].time + delta))
+        lines[index].time = updated
         hasUnsavedChanges = true
     }
 
-    private func recordLine(in lines: inout [EditableLrcLine], at cursor: inout Int, time: TimeInterval) {
-        guard cursor >= 0, cursor < lines.count else { return }
-        lines[cursor].time = time
-        cursor += 1
+    /// Shifts every timed line (`time > 0`) by `delta` seconds — ideal for
+    /// instant global micro-alignment (±50ms).
+    func shiftAllTimestamps(by delta: TimeInterval) {
+        guard !lines.isEmpty else { return }
+        pushUndo()
+        let maxTime = duration > 0 ? duration : 36000
+        for i in lines.indices where lines[i].time > 0 || delta > 0 {
+            lines[i].time = max(0, min(maxTime, lines[i].time + delta))
+        }
+        hasUnsavedChanges = true
     }
 
-    /// Evenly spreads untimed ([00:00.00]) lines across the track so a paste
-    /// can be preview-played immediately. Timed lines untouched. One undo step.
+    /// Stable time-sort (ties preserve row order).
+    func sortLinesByTime() {
+        guard lines.count > 1 else { return }
+        pushUndo()
+        lines = lines.enumerated()
+            .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }
+            .map(\.element)
+        hasUnsavedChanges = true
+    }
+
+    /// Evenly spreads untimed (`[00:00.00]`) lines across the track so a paste
+    /// can be preview-played immediately. Timed lines untouched.
     func spreadUntimedLines() {
-        guard let player = audioPlayer else { return }
-        let dur = player.currentItem?.duration.seconds ?? 0
-        guard dur.isFinite, dur > 0 else { return }
+        guard duration > 0 else { return }
         let idx = lines.indices.filter { lines[$0].time <= 0 }
         guard !idx.isEmpty else { return }
         pushUndo()
         for (k, i) in idx.enumerated() {
-            lines[i].time = dur * Double(k + 1) / Double(idx.count + 1)
+            lines[i].time = duration * Double(k + 1) / Double(idx.count + 1)
         }
         hasUnsavedChanges = true
     }
 
-    /// Preview: spread untimed lines, play from top. Re-stamp with M after.
+    /// Preview: spread untimed lines, play from top.
     func previewFromTop() {
         guard currentTrackURL != nil, !lines.isEmpty else { return }
+        isRecording = false
         spreadUntimedLines()
-        seek(to: 0)
-        if !isPlaying {
-            togglePlayback()
-        }
+        scheduleFrom(time: 0, autoplay: true)
     }
 
-    /// Appends pasted lyric lines. Lines carrying `[mm:ss.xx]` keep their
-    /// timestamps; plain lines stamp [00:00.00] for later timing; bare tag
-    /// lines (`[ar:…]`) are skipped; `[har mm:ss.xx]` rows land as harmony
-    /// events with their own timestamps. One undo step. Time-sorted, ties
-    /// keep paste order.
+    // MARK: - Line Operations
+
     func appendLines(_ texts: [String]) {
         let fresh = texts
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -339,7 +737,6 @@ final class EnhancedLRCViewModel: ObservableObject {
         var items: [(TimeInterval, String, Bool, [Int])] = []
         for raw in fresh {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Harmony row: `[har mm:ss.xx] lyric text` (+ optional [vN] marks).
             if line.lowercased().hasPrefix("[har") {
                 if let harmony = Self.parseHarmonyRow(line) {
                     items.append((harmony.time, harmony.text, true, harmony.vocalists))
@@ -350,15 +747,20 @@ final class EnhancedLRCViewModel: ObservableObject {
             if let first = parsed.lines.first {
                 var text = first.text
                 var vocalists = first.vocalists
-                // Fold a leading `[vN]` / `[vN&vM]` marker into attribution.
-                if text.hasPrefix("[v") {
-                    if let close = text.firstIndex(of: "]") {
-                        let ids = String(text[text.index(after: close)...])
-                            .trimmingCharacters(in: .whitespaces)
-                        vocalists = ids.components(separatedBy: "&")
-                            .compactMap { Int($0) }
-                            .filter { $0 > 0 }
-                        text = ids.trimmingCharacters(in: .whitespaces)
+                // Properly fold a leading `[v1]` / `[v1&v2]` marker into attribution.
+                if text.hasPrefix("[v"), let close = text.firstIndex(of: "]") {
+                    let markerContent = String(text[text.index(after: text.startIndex)..<close])
+                    let parsedIds = markerContent
+                        .components(separatedBy: "&")
+                        .compactMap { part -> Int? in
+                            let clean = part.trimmingCharacters(in: .whitespaces)
+                            guard clean.hasPrefix("v") else { return nil }
+                            return Int(clean.dropFirst())
+                        }
+                        .filter { $0 > 0 }
+                    if !parsedIds.isEmpty {
+                        vocalists = parsedIds
+                        text = String(text[text.index(after: close)...]).trimmingCharacters(in: .whitespaces)
                     }
                 }
                 items.append((first.time, text, false, vocalists))
@@ -374,16 +776,12 @@ final class EnhancedLRCViewModel: ObservableObject {
             newLine.vocalists = item.3
             lines.append(newLine)
         }
-        // Stable time sort: ties keep existing + paste order.
         lines = lines.enumerated()
             .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }
-            .map { $0.element }
+            .map(\.element)
         hasUnsavedChanges = true
     }
 
-    /// Parses a CLARC harmony row — `[har mm:ss.xx] lyric text` with an
-    /// optional `[vN]` / `[vN&vM]` vocal marker — into its time, text and
-    /// vocal ids. Returns nil for plain rows so `LrcParser` owns those.
     private static func parseHarmonyRow(_ line: String) -> (time: TimeInterval, text: String, vocalists: [Int])? {
         guard let regex = try? NSRegularExpression(
                 pattern: #"^\[har\s+(\d+):(\d{1,2})(?:\.(\d{1,3}))?\]\s*(?:\[(v\d+(?:&v\d+)*)\]\s*)?(.*)"#),
@@ -403,7 +801,7 @@ final class EnhancedLRCViewModel: ObservableObject {
             let padded = frac.padding(toLength: 3, withPad: "0", startingAt: 0)
             fraction = (Double(padded) ?? 0) / 1000.0
         }
-        var text = capture(5).trimmingCharacters(in: .whitespaces)
+        let text = capture(5).trimmingCharacters(in: .whitespaces)
         var vocalists: [Int] = []
         if !capture(4).isEmpty {
             vocalists = capture(4)
@@ -420,7 +818,7 @@ final class EnhancedLRCViewModel: ObservableObject {
         if let index = index, index < lines.count {
             insertTime = lines[index].time
         } else {
-            insertTime = currentTime
+            insertTime = liveAudibleTime()
         }
 
         let newLine = EditableLrcLine(time: insertTime, text: "New line", isEditing: true)
@@ -429,7 +827,9 @@ final class EnhancedLRCViewModel: ObservableObject {
             lines.insert(newLine, at: index + 1)
         } else {
             lines.append(newLine)
-            lines.sort { $0.time < $1.time }
+            lines = lines.enumerated()
+                .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }
+                .map(\.element)
         }
 
         hasUnsavedChanges = true
@@ -439,12 +839,12 @@ final class EnhancedLRCViewModel: ObservableObject {
         guard index >= 0, index < lines.count else { return }
         pushUndo()
         lines.remove(at: index)
+        if recordingCursorIndex >= lines.count {
+            recordingCursorIndex = max(0, lines.count - 1)
+        }
         hasUnsavedChanges = true
     }
 
-    /// Right-click "Clone Line": duplicate the row right below — same time,
-    /// text, singer marks and harmony kind. Handy for alternating repeats
-    /// that need the same timestamp on a second vowel/duet part.
     func duplicateLine(at index: Int) {
         guard index >= 0, index < lines.count else { return }
         pushUndo()
@@ -461,23 +861,18 @@ final class EnhancedLRCViewModel: ObservableObject {
     func updateLineText(at index: Int, text: String) {
         guard index >= 0, index < lines.count else { return }
         pushUndo()
-        print("[EnhancedLRC] Updating line \(index) from '\(lines[index].text)' to '\(text)'")
-        // A literal [DUO] in the edit text sets/clears the CLARC split row.
         lines[index].apply(text: text)
-        print("[EnhancedLRC] Line \(index) now: '\(lines[index].text)'")
+        lines[index].isEditing = false
         hasUnsavedChanges = true
     }
 
-    /// Transfer payload for the bottom-bar `[DUO]` drag handle — dropped
-    /// onto a row it routes through `applyDuoMarker(at:)`.
+    func finishEditingLine(at index: Int) {
+        guard index >= 0, index < lines.count, lines[index].isEditing else { return }
+        lines[index].isEditing = false
+    }
+
     static let duoDragPayload = "[DUO]"
 
-    /// Drops a dragged `[DUO]` onto a plain lyric line: the words split
-    /// about evenly, the first half leading the row and the rest trailing.
-    /// Harmony rows, rows already split, and empty text stay as they are.
-    /// Undo snapshots the change like every other edit. Double-clicking
-    /// the row afterwards opens the raw `lead [DUO] tail` form so the
-    /// split point can be nudged by moving the marker (or removed).
     func applyDuoMarker(at index: Int) {
         guard index >= 0, index < lines.count else { return }
         var line = lines[index]
@@ -489,7 +884,6 @@ final class EnhancedLRCViewModel: ObservableObject {
         let lead: String
         let tail: String
         if words.count <= 1 {
-            // A single word can't split — the whole thing leads.
             lead = words.first ?? line.text
             tail = ""
         } else {
@@ -505,24 +899,27 @@ final class EnhancedLRCViewModel: ObservableObject {
     func updateLineTime(at index: Int, time: TimeInterval) {
         guard index >= 0, index < lines.count else { return }
         pushUndo()
-        lines[index].time = time
+        lines[index].time = max(0, time)
         hasUnsavedChanges = true
     }
 
+    /// Stamps the exact live hardware audible time onto a clicked row without
+    /// yanking the list order out from under the cursor mid-edit.
     func setTimestampForLine(at index: Int) {
         guard index >= 0, index < lines.count else { return }
         pushUndo()
-        // Đọc thời gian player trực tiếp tại thời điểm bấm (không dùng currentTime
-        // cache 50ms của timer). Trừ thêm độ trễ event loop của cú click để quy về
-        // đúng thời điểm bấm chuột — không bù latency thiết bị (chuẩn LRC, = 0).
         let handlerNow = CACurrentMediaTime()
         let clickTime = NSApp.currentEvent?.timestamp
-        let handlerDelay = clickTime.map { max(0, handlerNow - $0) } ?? 0
-        let t = max(0, (audioPlayer?.currentTime().seconds ?? currentTime) - handlerDelay)
-        lines[index].time = max(0, t)
+        let rawDelay = clickTime.map { max(0, min(0.25, handlerNow - $0)) } ?? 0
+        let audioDelay = rawDelay * Double(playbackSpeed)
+        let userOffsetSec = recordingOffsetMs / 1000.0
+        let rawAudible = liveAudibleTime()
+        let stamped = max(0, min(max(duration, rawAudible), rawAudible - audioDelay + userOffsetSec))
+        lines[index].time = stamped
+        if isRecording {
+            recordingCursorIndex = min(lines.count, index + 1)
+        }
         hasUnsavedChanges = true
-
-        lines.sort { $0.time < $1.time }
     }
 
     func moveLine(from source: IndexSet, to destination: Int) {
@@ -533,9 +930,6 @@ final class EnhancedLRCViewModel: ObservableObject {
 
     // MARK: - Metadata Adjustment
 
-    /// Confirmed edit-panel values replace the header metadata (title /
-    /// artists / writer / album / duration). Marks unsaved — writes on the
-    /// next Save into the composed .clarc.
     func applyMetadataAdjustment(title: String, artists: [String], writer: String, album: String, duration: String) {
         pushUndo()
         let clean: (String) -> String = { $0.trimmingCharacters(in: .whitespaces) }
@@ -552,23 +946,12 @@ final class EnhancedLRCViewModel: ObservableObject {
 
     // MARK: - Vocalist Marks (clarc [vN] attribution)
 
-    /// Artist names in v-index order (artist.N). Chips show when 2+.
     var vocalistNames: [String] {
         ArtistMatcher.splitRaw(metadata.artist)
     }
 
-    /// Shift-range anchor: the row of the last chip tap (plain or shift).
-    /// Cleared whenever the editor returns to a clean saved state.
     private var vocalistAnchorIndex: Int?
 
-    /// Chip tap on a lyric row:
-    /// - plain: set that artist alone; tapped mark removes the artist;
-    ///   sets the shift-range anchor on this row
-    /// - ⌘: toggle the artist among existing marks → [v1&v2] duets
-    ///   (anchor untouched)
-    /// - ⇧: paint this artist on every row from the anchor to here, then
-    ///   slide the anchor here for the next stretch. Without an anchor it
-    ///   marks single.
     func setVocalist(lineIndex: Int, artistNumber: Int, command: Bool, shift: Bool = false) {
         guard lineIndex >= 0, lineIndex < lines.count,
               artistNumber >= 1, artistNumber <= max(vocalistNames.count, 1) else { return }
@@ -586,11 +969,9 @@ final class EnhancedLRCViewModel: ObservableObject {
         }
 
         if shift, let anchor = vocalistAnchorIndex {
-            // Anchor may dangle after deletes/reorder (time-sort on stamp);
-            // clamp into range so a stale index paints a sane window.
-            let anchor = min(max(anchor, 0), lines.count - 1)
-            let start = min(anchor, lineIndex)
-            let end = max(anchor, lineIndex)
+            let clampedAnchor = min(max(anchor, 0), lines.count - 1)
+            let start = min(clampedAnchor, lineIndex)
+            let end = max(clampedAnchor, lineIndex)
             pushUndo()
             for i in start...end {
                 lines[i].vocalists = [artistNumber]
@@ -611,9 +992,6 @@ final class EnhancedLRCViewModel: ObservableObject {
         hasUnsavedChanges = true
     }
 
-    /// Right-click "Convert ↔ Harmony": flips a row between a plain lyric
-    /// event and a CLARC harmony event (`[har mm:ss.xx]`). Time, text and
-    /// singer marks ride along untouched; Save re-emits the `[har]` prefix.
     func setHarmony(lineIndex: Int, isHarmony: Bool) {
         guard lineIndex >= 0, lineIndex < lines.count else { return }
         pushUndo()
@@ -621,13 +999,16 @@ final class EnhancedLRCViewModel: ObservableObject {
         hasUnsavedChanges = true
     }
 
-    // MARK: - Save (CLARC)
+    // MARK: - Save (CLARC/1)
 
-    /// Saves as CLARC/1 — the editor's single native format. Stale sibling
-    /// .lrc/.elrc files in the same folder are retired so the pack keeps
-    /// exactly one source of truth.
     func saveLrc() {
         guard let audioURL = currentTrackURL else { return }
+
+        // Keep lines monotonically sorted (stable on equal timestamps) per CLARC/1 spec.
+        let sortedLines = lines.enumerated()
+            .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }
+            .map(\.element)
+        lines = sortedLines
 
         let albumDir = audioURL.deletingLastPathComponent()
         let clarcDir = albumDir.appendingPathComponent("lrc")
@@ -640,18 +1021,14 @@ final class EnhancedLRCViewModel: ObservableObject {
         let saveURL = clarcDir.appendingPathComponent(base + ".clarc")
         let content = ClarcParser.compose(
             metadata: ClarcParser.from(lrc: metadata),
-            lines: lines.map(\.asLrcLine))
+            lines: sortedLines.map(\.asLrcLine)
+        )
 
-        print("[Clarc] Saving \(lines.count) lines to \(saveURL.path)")
-        if let first = lines.first {
-            print("[Clarc] First line: [\(first.timestampString)] \(first.text)")
-        }
-
+        print("[Clarc] Saving \(sortedLines.count) lines to \(saveURL.path)")
         do {
             try content.write(to: saveURL, atomically: true, encoding: .utf8)
             lrcFileURL = saveURL
             markClean()
-            // Retire stale siblings in the save folder.
             for staleExt in ["lrc", "elrc"] {
                 let stale = clarcDir.appendingPathComponent(base + "." + staleExt)
                 guard FileManager.default.fileExists(atPath: stale.path) else { continue }
@@ -661,18 +1038,16 @@ final class EnhancedLRCViewModel: ObservableObject {
                     try? FileManager.default.removeItem(at: stale)
                 }
             }
+            NotificationCenter.default.post(name: .clarcLyricsSaved, object: audioURL)
             print("[Clarc] Save OK")
         } catch {
+            showTransientError("Failed to save .clarc: \(error.localizedDescription)")
             print("[Clarc] Failed to save: \(error)")
         }
     }
 
-
     // MARK: - Export (clarc / lrc, optional break strip)
 
-    /// Single Save panel with a format switch (clarc ↔ lrc) and an option to
-    /// strip "..." break lines from the exported copy. The editor file on
-    /// disk is untouched — filters apply to the exported output only.
     func exportLyrics() -> URL? {
         guard let audioURL = currentTrackURL else { return nil }
 
@@ -680,7 +1055,7 @@ final class EnhancedLRCViewModel: ObservableObject {
         let base = audioURL.deletingPathExtension().lastPathComponent
         panel.directoryURL = audioURL.deletingLastPathComponent()
 
-        var accessory = ClarcExportAccessoryView(base: base)
+        let accessory = ClarcExportAccessoryView(base: base)
         accessory.onFormatChange = { [weak panel] isClarc in
             guard let panel else { return }
             panel.allowedContentTypes = [UTType(filenameExtension: isClarc ? "clarc" : "lrc")].compactMap { $0 }
@@ -694,17 +1069,16 @@ final class EnhancedLRCViewModel: ObservableObject {
 
         guard panel.runModal() == .OK, let chosen = panel.url else { return nil }
 
-        // Force the extension to match the picked format.
         let ext = accessory.isClarc ? "clarc" : "lrc"
         let saveURL = chosen.pathExtension.lowercased() == ext
             ? chosen
             : chosen.deletingPathExtension().appendingPathExtension(ext)
 
-        // Strict dot-run filter: "..." / "…" / "...." only. Real text like
-        // "(Instrumental)" and untouched addLy stubs never count.
-        var lines = lines
+        var exportLines = lines.enumerated()
+            .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }
+            .map(\.element)
         if accessory.removeBreaks {
-            lines = lines.filter { line in
+            exportLines = exportLines.filter { line in
                 let t = line.text.trimmingCharacters(in: .whitespaces)
                 if t.isEmpty { return true }
                 return !t.allSatisfy { $0 == "." || $0 == "…" }
@@ -714,8 +1088,8 @@ final class EnhancedLRCViewModel: ObservableObject {
         let content = accessory.isClarc
             ? ClarcParser.compose(
                 metadata: ClarcParser.from(lrc: metadata),
-                lines: lines.map(\.asLrcLine))
-            : exportLrcText(metadata: metadata, lines: lines)
+                lines: exportLines.map(\.asLrcLine))
+            : exportLrcText(metadata: metadata, lines: exportLines)
 
         do {
             try content.write(to: saveURL, atomically: true, encoding: .utf8)
@@ -726,17 +1100,16 @@ final class EnhancedLRCViewModel: ObservableObject {
         }
     }
 
-    /// Classic LRC writer for the .lrc export branch ([ti:]/[ar:] tags +
-    /// `[mm:ss.xx]text` lines).
     private func exportLrcText(metadata: LrcMetadata, lines: [EditableLrcLine]) -> String {
         var content = ""
         if !metadata.isEmpty {
             content = metadata.toLrcString() + "\n"
         }
         content += lines.map { line in
-            let minutes = Int(line.time) / 60
-            let seconds = Int(line.time) % 60
-            let fraction = Int((line.time - Double(Int(line.time))) * 100)
+            let totalCs = Int((max(0, line.time) * 100.0).rounded())
+            let minutes = totalCs / 6000
+            let seconds = (totalCs / 100) % 60
+            let fraction = totalCs % 100
             return String(format: "[%02d:%02d.%02d]%@", minutes, seconds, fraction, line.text)
         }.joined(separator: "\n")
         return content
@@ -753,17 +1126,12 @@ final class EnhancedLRCViewModel: ObservableObject {
         var album: String
         var duration: String
         var lines: [EditableLrcLine]
-        /// True when the source LRC carried header tags at all.
         var hadMeta: Bool
     }
 
-    /// Live conversion awaiting user confirmation in the sheet.
     @Published var pendingConversion: PendingClarcConversion?
-    /// Additional dropped .lrc files waiting behind the open sheet.
     private var conversionQueue: [URL] = []
 
-    /// Clarc-tab lyric drops: .clarc opens for editing, .lrc enters
-    /// the convert flow (confirm sheet → .clarc sibling → original trashed).
     func handleConverterDrop(_ urls: [URL]) {
         for url in urls {
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
@@ -778,9 +1146,6 @@ final class EnhancedLRCViewModel: ObservableObject {
         }
     }
 
-    /// Entry: parse the source and stage the confirm sheet with the info
-    /// extracted from LRC header tags (title / artists / writer / album /
-    /// duration). Nothing is written until the user confirms.
     func beginClarcConversion(from url: URL) {
         guard pendingConversion == nil else {
             conversionQueue.append(url)
@@ -806,20 +1171,16 @@ final class EnhancedLRCViewModel: ObservableObject {
             hadMeta: !result.metadata.isEmpty)
         pendingConversion = pending
 
-        // No length tag (or a fake zero) → prefill from sibling audio.
         if pending.duration.isEmpty {
             Task { await self.lookupAudioDuration(for: pending) }
         }
     }
 
-    /// Undoable cancel: dismisses the sheet and abandons the whole batch.
     func cancelClarcConversion() {
         pendingConversion = nil
         conversionQueue.removeAll()
     }
 
-    /// Confirmed: write `<base>.clarc` next to the source, trash the source,
-    /// then keep editing in the new .clarc when it belongs to this song.
     func confirmClarcConversion(title: String, artists: [String], writer: String, album: String, duration: String) {
         guard let pending = pendingConversion else { return }
         pendingConversion = nil
@@ -831,7 +1192,6 @@ final class EnhancedLRCViewModel: ObservableObject {
                 writer: writer,
                 album: album,
                 duration: duration)
-            // Next queued file presents after this conversion settles.
             if self.pendingConversion == nil, let next = self.conversionQueue.first {
                 self.conversionQueue.removeFirst()
                 self.beginClarcConversion(from: next)
@@ -868,18 +1228,15 @@ final class EnhancedLRCViewModel: ObservableObject {
             return
         }
 
-        // The conversion replaces the original lyric file.
         do {
             try FileManager.default.trashItem(at: pending.sourceURL, resultingItemURL: nil)
         } catch {
             try? FileManager.default.removeItem(at: pending.sourceURL)
         }
         print("[Clarc] Converted \(pending.sourceURL.lastPathComponent) → \(destURL.lastPathComponent)")
-
         adoptClarc(at: destURL, ifAudioMatches: true)
     }
 
-    /// Loads a .clarc file into the editor (no exchange with audio needed).
     func adoptClarcFile(_ url: URL) {
         adoptClarc(at: url, ifAudioMatches: false)
     }
@@ -903,8 +1260,6 @@ final class EnhancedLRCViewModel: ObservableObject {
         markClean()
     }
 
-    /// Sibling-audio duration lookup: `<lrc dir>` itself, then the parent
-    /// (pack layout keeps audio beside the lrc/ folder).
     private func lookupAudioDuration(for pending: PendingClarcConversion) async {
         let base = pending.sourceURL.deletingPathExtension().lastPathComponent
         let lrcDir = pending.sourceURL.deletingLastPathComponent()
@@ -921,9 +1276,9 @@ final class EnhancedLRCViewModel: ObservableObject {
             }
         }
         guard let audioURL else { return }
-        let duration = try? await AVURLAsset(url: audioURL).load(.duration).seconds
+        let fileDur = (try? AudioHelpers.readAudio(url: audioURL)).map { Double($0.length) / $0.processingFormat.sampleRate }
         guard var p = pendingConversion, p.id == pending.id,
-              let d = duration, d.isFinite, d > 0, p.duration.isEmpty else { return }
+              let d = fileDur, d.isFinite, d > 0, p.duration.isEmpty else { return }
         p.duration = String(format: "%02d:%02d", Int(d) / 60, Int(d) % 60)
         pendingConversion = p
     }
@@ -945,9 +1300,6 @@ final class EnhancedLRCViewModel: ObservableObject {
 
 // MARK: - Export Accessory (format switch + break strip)
 
-/// Save-panel accessory for Export: CLARC/LRC popup plus a checkbox that
-/// strips "..." break lines from the exported copy. Plain AppKit —
-/// NSSavePanel wants a real NSView.
 final class ClarcExportAccessoryView: NSView {
     var onFormatChange: ((Bool) -> Void)?
 

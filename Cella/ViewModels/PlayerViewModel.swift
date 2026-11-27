@@ -13,8 +13,27 @@ import MediaPlayer
 class PlayerViewModel {
     // MARK: - State
 
-    var playerState: PlayerState = .idle
+    var playerState: PlayerState = .idle {
+        didSet {
+            guard playerState != oldValue else { return }
+            switch playerState {
+            case .playing:
+                scheduleLegacyLrcUpgradeIfNeeded()
+            case .paused:
+                cancelLegacyLrcUpgrade(clearStaged: false)
+            case .autoMix, .idle, .loading, .analyzing:
+                cancelLegacyLrcUpgrade(clearStaged: true)
+            }
+        }
+    }
     var currentVolume: Float = 1.0
+    /// Incremented on every scroll/drag/mute interaction so the volume rail wakes
+    /// even when pushing against 0% or 100%.
+    var volumeInteractionTick: Int = 0
+    /// Elastic rubber-band stretch `[-1, 1]` when pushing past 0% or 100%.
+    var volumeOverscroll: CGFloat = 0
+    /// True while actively scrolling/dragging volume so the rail smoothly blooms wider.
+    var isVolumeActivelyAdjusting: Bool = false
     var importError: String?
     var analysisProgress: Double = 0
     var analyzedTrackCount: Int = 0
@@ -74,6 +93,8 @@ class PlayerViewModel {
     var nextLyrics: [LrcLine] = []
     var lyricsMode: LyricsMode = .off
     var currentLyricsTrackURL: URL?
+    /// Resolved lyric file URL backing `currentLyrics` (`.clarc` or legacy `.lrc`).
+    var currentLyricsFileURL: URL?
 
     /// During a crossfade the audible track is already switching, but the
     /// engine's currentTime still tracks the outgoing player until the handoff
@@ -111,15 +132,44 @@ class PlayerViewModel {
     private var albumPillDelayTask: Task<Void, Never>?
     var albumPickerVisible: Bool = false
 
-    // MARK: - Dropped LRC Import
+    // MARK: - Dropped LRC Import & Legacy LRC Upgrade
 
-    /// Brief drop feedback (app-wide .lrc drops). Auto-clears.
+    /// Staged `.lrc` awaiting one-tap Return (Enter) confirmation to convert/upgrade
+    /// into Cella's native `CLARC/1` format.
+    struct PendingLrcConversion: Identifiable, Equatable {
+        let id = UUID()
+        let sourceURL: URL
+        let targetTrackURL: URL
+        let targetTrackTitle: String
+        let targetTrackArtists: [String]
+        let targetAlbumName: String?
+        let targetDuration: TimeInterval
+        let lineCount: Int
+        /// `false` for a freshly dropped `.lrc` (lyrics hidden until confirmed);
+        /// `true` for a song already backed by a legacy `.lrc` (appears after 5s of playback).
+        let isUpgrade: Bool
+    }
+
+    /// Brief drop feedback (app-wide .lrc/.clarc drops). Auto-clears.
     var dropNotice: String?
     private var dropNoticeTask: Task<Void, Never>?
 
-    /// .lrc files awaiting a target song pick (picker shows them in turn).
+    /// .lrc/.clarc files awaiting a target song pick (picker shows them in turn).
     /// ContentView presents the song picker while this is non-empty.
     var pendingLrcQueue: [URL] = []
+
+    /// Dropped or legacy `.lrc` files waiting for Return (Enter) confirmation to convert to `.clarc`.
+    var pendingLrcConversions: [PendingLrcConversion] = []
+
+    /// Active `.lrc → .clarc` confirmation shown in the pill below the playing bar.
+    var pendingLrcConversion: PendingLrcConversion? {
+        pendingLrcConversions.first
+    }
+
+    /// 5-second delay task before offering a Clarc upgrade pill on songs using legacy `.lrc`.
+    private var legacyLrcUpgradeTask: Task<Void, Never>?
+    /// Standardized URLs of legacy `.lrc` files whose upgrade prompt was dismissed this session.
+    private var dismissedUpgradeLrcURLs: Set<URL> = []
 
     /// Lyric files a drop may attach: .lrc + .clarc.
     static let droppedLrcExtensions: Set<String> = ["lrc", "clarc"]
@@ -136,9 +186,10 @@ class PlayerViewModel {
         }
     }
 
-    /// App-wide .lrc drop entry point. A lone file attaches straight
-    /// to the playing song; anything else queues for the song picker
-    /// (one pick per file, in order).
+    /// App-wide lyric drop entry point. A lone `.clarc` attaches straight to the
+    /// playing song; a lone `.lrc` stages for Return (Enter) conversion under the
+    /// playing bar (lyrics do not show until confirmed). Multi-file drops queue
+    /// for the song picker (one pick per file, in order).
     func handleDroppedLrc(_ url: URL) {
         handleDroppedLrcs([url])
     }
@@ -150,7 +201,12 @@ class PlayerViewModel {
         }
         guard !files.isEmpty else { return }
         if files.count == 1, let track = mixQueue?.currentTrack {
-            attachDroppedLrc(files[0], to: track)
+            let file = files[0]
+            if file.pathExtension.lowercased() == "lrc" {
+                stagePendingLrcConversion(file, for: track, replaceSingle: true)
+            } else {
+                attachDroppedLrc(file, to: track)
+            }
             return
         }
         guard let queue = mixQueue, !queue.isEmpty else {
@@ -162,33 +218,248 @@ class PlayerViewModel {
         pendingLrcQueue.append(contentsOf: fresh)
     }
 
-    /// Moves a dropped lyric file into the song's album lrc/ folder as
-    /// `<SongBaseName>.<ext>` (overwriting) and reloads lyrics if playing.
+    /// Stages a dropped `.lrc` file for user confirmation (Return / Enter) to convert
+    /// to `.clarc`. Does NOT move the file or display lyrics until confirmed.
+    func stagePendingLrcConversion(_ srcURL: URL, for track: TrackAsset, replaceSingle: Bool = false) {
+        guard FileManager.default.fileExists(atPath: srcURL.path) else { return }
+        let standardized = srcURL.standardizedFileURL
+
+        // Dedupe overlapping drop zones delivering the same file twice.
+        if pendingLrcConversions.contains(where: {
+            !$0.isUpgrade && $0.sourceURL.standardizedFileURL == standardized && $0.targetTrackURL == track.url
+        }) {
+            return
+        }
+
+        // Validate readable lyric content before showing the confirmation pill.
+        let parsed = LrcParser.load(from: srcURL)
+        let lineCount: Int
+        if !parsed.lines.isEmpty || !parsed.metadata.isEmpty {
+            lineCount = parsed.lines.count
+        } else if let raw = try? String(contentsOf: srcURL, encoding: .utf8),
+                  let clarcDoc = ClarcParser.parse(raw),
+                  !clarcDoc.lines.isEmpty || !clarcDoc.metadata.isEmpty {
+            lineCount = clarcDoc.lines.count
+        } else {
+            showDropNotice("No lyrics inside \(srcURL.lastPathComponent)")
+            return
+        }
+
+        // An explicit manual drop takes priority over any background 5s legacy upgrade prompt.
+        cancelLegacyLrcUpgrade(clearStaged: true)
+
+        let duration = track.analysis?.duration
+            ?? (track.url == mixQueue?.currentTrack?.url ? currentDuration : 0)
+
+        let item = PendingLrcConversion(
+            sourceURL: srcURL,
+            targetTrackURL: track.url,
+            targetTrackTitle: track.trackTitle,
+            targetTrackArtists: track.artists,
+            targetAlbumName: track.albumName,
+            targetDuration: duration,
+            lineCount: lineCount,
+            isUpgrade: false
+        )
+
+        if replaceSingle, pendingLrcConversions.count <= 1 {
+            pendingLrcConversions = [item]
+        } else {
+            pendingLrcConversions.append(item)
+        }
+    }
+
+    /// Cancels the 5-second legacy `.lrc` upgrade countdown; optionally clears any
+    /// staged background upgrade pill (never touches manually dropped `.lrc` entries).
+    private func cancelLegacyLrcUpgrade(clearStaged: Bool) {
+        legacyLrcUpgradeTask?.cancel()
+        legacyLrcUpgradeTask = nil
+        if clearStaged {
+            pendingLrcConversions.removeAll { $0.isUpgrade }
+        }
+    }
+
+    /// When the currently playing song is backed by a legacy `.lrc` file, waits 5 seconds
+    /// of active playback (mirroring AlbumPill's Hi-So reveal) before offering the
+    /// transparent LRC → Clarc upgrade pill below the playing bar.
+    private func scheduleLegacyLrcUpgradeIfNeeded() {
+        legacyLrcUpgradeTask?.cancel()
+        legacyLrcUpgradeTask = nil
+
+        guard playerState == .playing,
+              !currentLyricsIsClarc,
+              !currentLyrics.isEmpty,
+              let track = mixQueue?.currentTrack,
+              let lrcURL = currentLyricsFileURL,
+              currentLyricsTrackURL == track.url,
+              lrcURL.pathExtension.lowercased() == "lrc",
+              FileManager.default.fileExists(atPath: lrcURL.path) else {
+            return
+        }
+
+        let standardized = lrcURL.standardizedFileURL
+        guard !dismissedUpgradeLrcURLs.contains(standardized) else { return }
+        // Never interrupt a manually dropped `.lrc`, and don't double-stage the same upgrade.
+        guard !pendingLrcConversions.contains(where: { !$0.isUpgrade }) else { return }
+        if pendingLrcConversions.contains(where: {
+            $0.isUpgrade && $0.sourceURL.standardizedFileURL == standardized && $0.targetTrackURL == track.url
+        }) {
+            return
+        }
+
+        let targetURL = track.url
+        let lineCount = currentLyrics.count
+        legacyLrcUpgradeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.legacyLrcUpgradeTask = nil
+
+            guard self.playerState == .playing,
+                  !self.currentLyricsIsClarc,
+                  let current = self.mixQueue?.currentTrack,
+                  current.url == targetURL,
+                  self.currentLyricsFileURL?.standardizedFileURL == standardized,
+                  FileManager.default.fileExists(atPath: lrcURL.path),
+                  !self.dismissedUpgradeLrcURLs.contains(standardized),
+                  !self.pendingLrcConversions.contains(where: { !$0.isUpgrade }) else {
+                return
+            }
+
+            let duration = current.analysis?.duration ?? self.currentDuration
+            let item = PendingLrcConversion(
+                sourceURL: lrcURL,
+                targetTrackURL: current.url,
+                targetTrackTitle: current.trackTitle,
+                targetTrackArtists: current.artists,
+                targetAlbumName: current.albumName,
+                targetDuration: duration,
+                lineCount: lineCount,
+                isUpgrade: true
+            )
+            self.pendingLrcConversions.removeAll { $0.isUpgrade }
+            self.pendingLrcConversions.append(item)
+        }
+    }
+
+    /// Converts the active pending `.lrc` into a valid `CLARC/1` file inside the
+    /// song's album `lrc/` folder, trashes the old `.lrc`, and reloads lyrics live.
+    func confirmPendingLrcConversion() {
+        guard !pendingLrcConversions.isEmpty else { return }
+        cancelLegacyLrcUpgrade(clearStaged: false)
+        let pending = pendingLrcConversions.removeFirst()
+        dismissedUpgradeLrcURLs.remove(pending.sourceURL.standardizedFileURL)
+        guard FileManager.default.fileExists(atPath: pending.sourceURL.path) else {
+            showDropNotice("Source .lrc file no longer exists")
+            return
+        }
+
+        // Parse legacy LRC (or rescue if a CLARC document was saved with .lrc extension).
+        var meta: ClarcMetadata
+        let lines: [LrcLine]
+        if let raw = try? String(contentsOf: pending.sourceURL, encoding: .utf8),
+           let existingClarc = ClarcParser.parse(raw) {
+            meta = existingClarc.metadata
+            lines = existingClarc.lines
+        } else {
+            let loaded = LrcParser.load(from: pending.sourceURL)
+            meta = ClarcParser.from(lrc: loaded.metadata)
+            lines = loaded.lines
+        }
+
+        // Enrich missing metadata fields from the target track so the generated .clarc is complete.
+        if meta.title.isEmpty {
+            meta.title = pending.targetTrackTitle
+        }
+        if meta.artists.isEmpty, !pending.targetTrackArtists.isEmpty {
+            meta.artists = pending.targetTrackArtists
+        }
+        if meta.album.isEmpty, let album = pending.targetAlbumName, !album.isEmpty {
+            meta.album = album
+        }
+        if meta.duration.isEmpty, pending.targetDuration > 0 {
+            let totalSec = Int(pending.targetDuration.rounded())
+            meta.duration = String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
+        }
+
+        let clarcContent = ClarcParser.compose(metadata: meta, lines: lines)
+        let albumDir = pending.targetTrackURL.deletingLastPathComponent()
+        let lrcDir = albumDir.appendingPathComponent("lrc")
+        let base = pending.targetTrackURL.deletingPathExtension().lastPathComponent
+        let dest = lrcDir.appendingPathComponent(base + ".clarc")
+
+        do {
+            try FileManager.default.createDirectory(at: lrcDir, withIntermediateDirectories: true)
+            try clarcContent.write(to: dest, atomically: true, encoding: .utf8)
+
+            // Move the source .lrc (and any stale sibling .lrc) to Trash so .clarc is the clean twin.
+            if pending.sourceURL.standardizedFileURL != dest.standardizedFileURL {
+                do {
+                    try FileManager.default.trashItem(at: pending.sourceURL, resultingItemURL: nil)
+                } catch {
+                    try? FileManager.default.removeItem(at: pending.sourceURL)
+                }
+            }
+            let staleSiblingLrc = lrcDir.appendingPathComponent(base + ".lrc")
+            if staleSiblingLrc.standardizedFileURL != pending.sourceURL.standardizedFileURL,
+               FileManager.default.fileExists(atPath: staleSiblingLrc.path) {
+                try? FileManager.default.trashItem(at: staleSiblingLrc, resultingItemURL: nil)
+            }
+
+            if pending.targetTrackURL == mixQueue?.currentTrack?.url {
+                loadLyrics(for: pending.targetTrackURL)
+            }
+            let verb = pending.isUpgrade ? "Upgraded" : "Converted"
+            log("\(verb) LRC → Clarc: \(pending.targetTrackTitle) ← \(pending.sourceURL.lastPathComponent)")
+            showDropNotice("\(verb) to Clarc: \(pending.targetTrackTitle)")
+        } catch {
+            showDropNotice("Couldn't convert to Clarc: \(error.localizedDescription)")
+        }
+    }
+
+    /// Dismisses the active pending `.lrc → .clarc` confirmation without modifying any files.
+    func cancelPendingLrcConversion() {
+        guard !pendingLrcConversions.isEmpty else { return }
+        let removed = pendingLrcConversions.removeFirst()
+        if removed.isUpgrade {
+            dismissedUpgradeLrcURLs.insert(removed.sourceURL.standardizedFileURL)
+        }
+    }
+
+    /// Attaches a dropped lyric file to a song: `.lrc` stages for Return confirmation
+    /// to convert to `.clarc`; `.clarc` moves directly into `<album>/lrc/<Song>.clarc`.
     func attachDroppedLrc(_ srcURL: URL, to track: TrackAsset) {
         let ext = srcURL.pathExtension.lowercased()
         guard Self.droppedLrcExtensions.contains(ext) else {
             showDropNotice("Not a lyric file")
             return
         }
-        // CLARC is the native lyric format — a legacy .lrc drop is re-targeted
-        // as the .clarc twin so lyric input never lands as plain LRC.
-        let destExt = (ext == "lrc") ? "clarc" : ext
+        if ext == "lrc" {
+            stagePendingLrcConversion(srcURL, for: track, replaceSingle: false)
+            return
+        }
         guard FileManager.default.fileExists(atPath: srcURL.path) else { return }
         let albumDir = track.url.deletingLastPathComponent()
         let lrcDir = albumDir.appendingPathComponent("lrc")
         let base = track.url.deletingPathExtension().lastPathComponent
-        let dest = lrcDir.appendingPathComponent(base + "." + destExt)
+        let dest = lrcDir.appendingPathComponent(base + ".clarc")
         do {
             try FileManager.default.createDirectory(at: lrcDir, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
+            if srcURL.standardizedFileURL != dest.standardizedFileURL {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                do {
+                    try FileManager.default.moveItem(at: srcURL, to: dest)
+                } catch {
+                    // Cross-volume move: copy + remove instead.
+                    try FileManager.default.copyItem(at: srcURL, to: dest)
+                    try? FileManager.default.removeItem(at: srcURL)
+                }
             }
-            do {
-                try FileManager.default.moveItem(at: srcURL, to: dest)
-            } catch {
-                // Cross-volume move: copy + remove instead.
-                try FileManager.default.copyItem(at: srcURL, to: dest)
-                try? FileManager.default.removeItem(at: srcURL)
+            // Clean up any stale .lrc sibling now that a .clarc is attached.
+            let staleLrc = lrcDir.appendingPathComponent(base + ".lrc")
+            if FileManager.default.fileExists(atPath: staleLrc.path) {
+                try? FileManager.default.trashItem(at: staleLrc, resultingItemURL: nil)
             }
             if track.url == mixQueue?.currentTrack?.url {
                 loadLyrics(for: track.url)
@@ -283,6 +554,37 @@ class PlayerViewModel {
 
     func hasLyric(for track: TrackAsset) -> Bool {
         hasLyric(for: track.url)
+    }
+
+    /// True when the resolved lyric file for `track` uses the native `.clarc` format.
+    func hasClarcLyric(for track: TrackAsset) -> Bool {
+        guard let folder = playlistFolderURL else { return false }
+        guard let first = lyricCandidates(for: track.url, folder: folder)
+            .first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            return false
+        }
+        return first.pathExtension.lowercased() == "clarc"
+    }
+
+    /// Returns the timestamps of the first and last non-gap sung lyric lines for `trackURL`
+    /// when a `.clarc` or `.lrc` file exists, allowing AutoMix to finish the outgoing track's
+    /// final sung phrase cleanly and preserve a generous runway before the incoming first vocal.
+    private func lyricBounds(for trackURL: URL) -> (first: Double?, last: Double?) {
+        let lines: [LrcLine]
+        if trackURL == currentLyricsTrackURL, !currentLyrics.isEmpty {
+            lines = currentLyrics
+        } else if let folder = playlistFolderURL,
+                  let candidate = lyricCandidates(for: trackURL, folder: folder)
+                    .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            lines = parseLyricFile(at: candidate)
+        } else {
+            return (nil, nil)
+        }
+        let sung = lines.filter { line in
+            let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && trimmed != "..." && trimmed != "…"
+        }
+        return (sung.first?.time, sung.last?.time)
     }
 
     var isTransitioning: Bool {
@@ -486,7 +788,12 @@ class PlayerViewModel {
         if playerState == .playing, queue.count > 1,
            let current = queue.currentTrack, let next = queue.nextTrack,
            next.url != current.url {
-            let params = crossfader.computeCrossfadeParams(outgoing: current, incoming: next)
+            let nextLyrics = lyricBounds(for: next.url)
+            let params = crossfader.computeCrossfadeParams(
+                outgoing: current,
+                incoming: next,
+                incomingFirstLyric: nextLyrics.first
+            )
             if audioEngine.crossfadeTriggerDelay <= 12.0 {
                 audioEngine.prepareCrossfadeBuffer(
                     incomingURL: next.url,
@@ -929,6 +1236,19 @@ class PlayerViewModel {
         print("[PlayerViewModel] crossfadeToTrack → \(queue.tracks[index].fileName) (idx \(index), current \(queue.currentIndex))")
 
         let outgoingURL = outgoing.url
+        let targetTrack = queue.tracks[index]
+        // Warm the incoming decode during the downbeat hold so lossless/long files
+        // never stall the main thread right on the bar-aligned handoff.
+        let warmParams = crossfader.computeCrossfadeParams(
+            outgoing: outgoing,
+            incoming: targetTrack,
+            context: .manualSkip
+        )
+        audioEngine.prepareCrossfadeBuffer(
+            incomingURL: targetTrack.url,
+            params: warmParams,
+            incomingAnalysis: targetTrack.analysis
+        )
         // Beat-fit: hold the blend for the next outgoing downbeat so the
         // handoff always lands on a bar line.
         waitForDownbeatThen(outgoing: outgoing) { [weak self] in
@@ -1097,19 +1417,77 @@ class PlayerViewModel {
 
     // MARK: - Actions
 
+    /// Unthrottled target volume accumulator so 120Hz trackpad deltas never read stale UI state.
+    private var targetVolume: Float = 1.0
+    private var preMuteVolume: Float = 0.8
+    private var pendingScrollVolume: Float?
+    private var lastScrollVolumeTime: CFAbsoluteTime = 0
+    private var volumeScrollFlushTask: Task<Void, Never>?
+    private var volumeSettleTask: Task<Void, Never>?
+    private var volumeOverscrollReleaseTask: Task<Void, Never>?
+
     func setVolume(_ volume: Float) {
-        currentVolume = volume
-        audioEngine.smoothVolume(to: volume)
+        let v = min(1, max(0, volume))
+        targetVolume = v
+        if v > 0.02 { preMuteVolume = v }
+        currentVolume = v
+        volumeOverscroll = 0
+        volumeInteractionTick += 1
+        audioEngine.glideVolume(to: v)
     }
 
     func setVolumeImmediate(_ volume: Float) {
-        currentVolume = volume
-        audioEngine.setVolumeImmediate(volume)
+        let v = min(1, max(0, volume))
+        targetVolume = v
+        if v > 0.02 { preMuteVolume = v }
+        currentVolume = v
+        volumeOverscroll = 0
+        audioEngine.setVolumeImmediate(v)
     }
 
-    /// Scroll-driven volume: engine updates immediately, UI throttled to 60Hz to avoid stuttering video
-    private var pendingScrollVolume: Float?
-    private var lastScrollVolumeTime: CFAbsoluteTime = 0
+    /// Interactive rail drag: silky perceptual audio glide + elastic overscroll when
+    /// pulling past 0% or 100%, without the old 2-second ramp lag.
+    func setVolumeFromDrag(_ volume: Float, overscroll: CGFloat = 0) {
+        let v = min(1, max(0, volume))
+        targetVolume = v
+        if v > 0.02 { preMuteVolume = v }
+        volumeScrollFlushTask?.cancel()
+        pendingScrollVolume = nil
+        volumeSettleTask?.cancel()
+        volumeOverscrollReleaseTask?.cancel()
+        isVolumeActivelyAdjusting = true
+        currentVolume = v
+        volumeOverscroll = max(-1, min(1, overscroll))
+        volumeInteractionTick += 1
+        audioEngine.glideVolume(to: v)
+    }
+
+    func endVolumeDrag() {
+        volumeOverscrollReleaseTask?.cancel()
+        volumeSettleTask?.cancel()
+        volumeOverscroll = 0
+        isVolumeActivelyAdjusting = false
+    }
+
+    /// Quick mute ↔ restore previous volume (clicking the speaker glyph on the rail).
+    func toggleMuteVolume() {
+        volumeScrollFlushTask?.cancel()
+        pendingScrollVolume = nil
+        volumeOverscroll = 0
+        if targetVolume > 0.01 {
+            preMuteVolume = targetVolume
+            targetVolume = 0
+            currentVolume = 0
+            audioEngine.smoothVolume(to: 0, duration: 0.18)
+        } else {
+            let restored = max(0.25, preMuteVolume)
+            targetVolume = restored
+            currentVolume = restored
+            audioEngine.smoothVolume(to: restored, duration: 0.22)
+        }
+        volumeInteractionTick += 1
+        scheduleVolumeActiveSettle()
+    }
 
     // MARK: - LRC Editor Auto Fade
 
@@ -1154,26 +1532,98 @@ class PlayerViewModel {
         log("Resumed from LRC editor")
     }
 
-    func setVolumeForScroll(_ volume: Float) {
-        let v = min(1, max(0, volume))
-        audioEngine.setVolumeImmediate(v)
+    /// Scroll-driven volume on Tab Cella: differentiates trackpad pixel deltas vs
+    /// discrete mouse wheel notches, accumulates without stale-state loss, applies
+    /// silky perceptual audio glide, and adds gentle rubber-band bounce at 0% / 100%.
+    func adjustVolumeByScroll(deltaY: CGFloat, isPrecise: Bool) {
+        let scale: Float = isPrecise ? 0.0022 : 0.045
+        let delta = Float(deltaY) * scale
+        let rawNext = targetVolume + delta
+        let clamped = min(1, max(0, rawNext))
+        targetVolume = clamped
+        if clamped > 0.02 { preMuteVolume = clamped }
+
+        audioEngine.glideVolume(to: clamped)
+
+        // Elastic rubber-band tension when pushing past 100% or 0%.
+        if rawNext > 1.0 {
+            let excess = CGFloat(rawNext - 1.0)
+            let combined = volumeOverscroll + excess * 2.4
+            volumeOverscroll = CGFloat(tanh(Double(max(0, combined))))
+            scheduleOverscrollRelease()
+        } else if rawNext < 0.0 {
+            let excess = CGFloat(-rawNext)
+            let combined = (-volumeOverscroll) + excess * 2.4
+            volumeOverscroll = -CGFloat(tanh(Double(max(0, combined))))
+            scheduleOverscrollRelease()
+        } else if abs(volumeOverscroll) > 0.001 {
+            volumeOverscroll = 0
+            volumeOverscrollReleaseTask?.cancel()
+        }
+
+        isVolumeActivelyAdjusting = true
+        scheduleVolumeActiveSettle()
+
+        // Coalesce SwiftUI state writes to 60Hz (~16ms) so scrolling stays silky on ProMotion/60Hz.
         let now = CFAbsoluteTimeGetCurrent()
-        // Coalesce UI updates to ~30Hz so SwiftUI doesn't thrash every scroll delta
-        if now - lastScrollVolumeTime > 0.033 {
+        if now - lastScrollVolumeTime >= 0.016 {
             lastScrollVolumeTime = now
-            currentVolume = v
+            currentVolume = clamped
+            volumeInteractionTick += 1
             pendingScrollVolume = nil
+            volumeScrollFlushTask?.cancel()
         } else {
-            pendingScrollVolume = v
-            // Flush pending on next frame
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 33_000_000)
-                guard let self, let pending = self.pendingScrollVolume else { return }
-                self.pendingScrollVolume = nil
-                self.lastScrollVolumeTime = CFAbsoluteTimeGetCurrent()
-                self.currentVolume = pending
+            pendingScrollVolume = clamped
+            if volumeScrollFlushTask == nil {
+                volumeScrollFlushTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                    guard let self else { return }
+                    self.volumeScrollFlushTask = nil
+                    guard let pending = self.pendingScrollVolume else { return }
+                    self.pendingScrollVolume = nil
+                    self.lastScrollVolumeTime = CFAbsoluteTimeGetCurrent()
+                    self.currentVolume = pending
+                    self.volumeInteractionTick += 1
+                }
             }
         }
+    }
+
+    /// Releases rubber-band overscroll cleanly when scroll gesture or momentum ends.
+    func endVolumeScroll() {
+        volumeOverscrollReleaseTask?.cancel()
+        volumeOverscrollReleaseTask = nil
+        if abs(volumeOverscroll) > 0.001 {
+            volumeOverscroll = 0
+        }
+        scheduleVolumeActiveSettle()
+    }
+
+    private func scheduleOverscrollRelease() {
+        volumeOverscrollReleaseTask?.cancel()
+        volumeOverscrollReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.volumeOverscroll = 0
+        }
+    }
+
+    private func scheduleVolumeActiveSettle() {
+        volumeSettleTask?.cancel()
+        volumeSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.isVolumeActivelyAdjusting = false
+        }
+    }
+
+    func setVolumeForScroll(_ volume: Float) {
+        let v = min(1, max(0, volume))
+        targetVolume = v
+        if v > 0.02 { preMuteVolume = v }
+        audioEngine.glideVolume(to: v)
+        currentVolume = v
+        volumeInteractionTick += 1
     }
 
     func selectPreset(_ preset: OrquestaPreset) {
@@ -1240,13 +1690,20 @@ class PlayerViewModel {
             startBackgroundQueueAnalysis()
         }
         // Compute the upcoming transition once, then re-arm the automatic
-        // trigger with the REAL incoming landing segment (after intro trim)
-        // so the second-half energy seam compares against audio that plays.
-        let params = crossfader.computeCrossfadeParams(outgoing: current, incoming: next)
+        // trigger with BOTH the real incoming landing point AND the outgoing
+        // track's final lyric timestamp so AutoMix never cuts mid-vocal.
+        let currentLyricBounds = lyricBounds(for: current.url)
+        let nextLyricBounds = lyricBounds(for: next.url)
+        let params = crossfader.computeCrossfadeParams(
+            outgoing: current,
+            incoming: next,
+            incomingFirstLyric: nextLyricBounds.first
+        )
         audioEngine.rescheduleForNextTrack(
             nextAnalysis: next.analysis,
             incomingEntryTime: params.vocalConnectionPoint,
-            crossfadeDuration: params.duration
+            crossfadeDuration: params.duration,
+            outgoingLastLyric: currentLyricBounds.last
         )
         // Fire early enough that even a long lossless decode usually lands
         // before the trigger; if trigger is already close, stage immediately.
@@ -1288,9 +1745,12 @@ class PlayerViewModel {
         // (found or not). Views gate "no lyrics" states on it so a fresh
         // track never flashes the centered fallback before lookup lands.
         lyricsResolvedURL = trackURL
+        cancelLegacyLrcUpgrade(clearStaged: true)
         guard let folder = playlistFolderURL else {
             currentLyrics = []
             currentLyricsIsClarc = false
+            currentLyricsTrackURL = nil
+            currentLyricsFileURL = nil
             nextLyrics = []
             return
         }
@@ -1304,6 +1764,7 @@ class PlayerViewModel {
             // hide, reveal pulse) is CLARC-only — .lrc renders dots plainly.
             currentLyricsIsClarc = lyricURL.pathExtension.lowercased() == "clarc"
             currentLyricsTrackURL = trackURL
+            currentLyricsFileURL = lyricURL
             print("[PlayerViewModel] Loaded lyrics: \(currentLyrics.count) lines from \(lyricURL.lastPathComponent)")
             found = true
             break
@@ -1312,6 +1773,9 @@ class PlayerViewModel {
             currentLyrics = []
             currentLyricsIsClarc = false
             currentLyricsTrackURL = nil
+            currentLyricsFileURL = nil
+        } else if !currentLyricsIsClarc {
+            scheduleLegacyLrcUpgradeIfNeeded()
         }
         if let nextTrack = mixQueue?.nextTrack {
             let nextCandidates = lyricCandidates(for: nextTrack.url, folder: folder)
@@ -1490,7 +1954,7 @@ class PlayerViewModel {
         guard analysis.beatConfidence >= AudioConfig.standard.minBeatConfidenceForSync else {
             return 0
         }
-        let now = audioEngine.currentTime
+        let now = audioEngine.renderTime
         if let nextBar = analysis.barTimestamps.first(where: { $0 > now + 0.05 }) {
             let barDelay = nextBar - now
             if barDelay <= maxWait {
@@ -1895,9 +2359,11 @@ class PlayerViewModel {
         print("[PlayerViewModel] CROSSFADE-SRC=blendIntoRequested out=\(source.fileName) in=\(incoming.fileName) idx=\(index)")
 
         playerState = .autoMix
+        let incomingLyricBounds = lyricBounds(for: incoming.url)
         let params = crossfader.computeCrossfadeParams(
             outgoing: source,
-            incoming: incoming
+            incoming: incoming,
+            incomingFirstLyric: incomingLyricBounds.first
         )
         beginCrossfadeLyrics(for: incoming, entryTime: params.vocalConnectionPoint)
         let started = audioEngine.crossfadeToNext(
@@ -1998,10 +2464,12 @@ class PlayerViewModel {
 
             playerState = .autoMix
 
+            let nextLyricBounds = lyricBounds(for: nextTrack.url)
             let params = crossfader.computeCrossfadeParams(
                 outgoing: outgoingTrack,
                 incoming: nextTrack,
-                context: .automatic
+                context: .automatic,
+                incomingFirstLyric: nextLyricBounds.first
             )
             log("AutoMix [\(params.style.rawValue)] → \(nextName) (\(String(format: "%.1f", params.duration))s, \(params.styleReason))")
 

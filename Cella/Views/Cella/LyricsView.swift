@@ -220,6 +220,14 @@ struct LyricsView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .clipped()
+        .onChange(of: lyrics.first?.id) { _, _ in
+            measuredHeights = [:]
+            duoLeadWidths = [:]
+        }
+        .onChange(of: nextLyrics.first?.id) { _, _ in
+            nextMeasuredHeights = [:]
+            nextDuoLeadWidths = [:]
+        }
     }
 
     // MARK: - Float

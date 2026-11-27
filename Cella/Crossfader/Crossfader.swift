@@ -81,10 +81,13 @@ struct Crossfader {
     // MARK: - Crossfade Parameter Computation
 
     /// Computes crossfade parameters for a transition between two tracks.
+    /// `incomingFirstLyric` (optional, from `.clarc`/`.lrc`) prevents cutting
+    /// the incoming track's natural intro or landing too close to its first vocal.
     func computeCrossfadeParams(
         outgoing: TrackAsset,
         incoming: TrackAsset,
-        context: TransitionContext = .automatic
+        context: TransitionContext = .automatic,
+        incomingFirstLyric: Double? = nil
     ) -> CrossfadeParams {
         let outAnalysis = outgoing.analysis
         let inAnalysis = incoming.analysis
@@ -93,7 +96,8 @@ struct Crossfader {
         let inConf = inAnalysis?.beatConfidence ?? 0
         let bothRhythmic = outConf >= config.minBeatConfidenceForSync && inConf >= config.minBeatConfidenceForSync
 
-        // Tempo match FIRST: only beat-sync when both tracks have reliable beats.
+        // Tempo match FIRST: only beat-sync when both tracks have crisp, reliable beats
+        // and fall within a musical ±8% window (direct or 2:1 octave ratio).
         let rawMatch = Self.computeTempoMatch(
             outBPM: outAnalysis?.bpm,
             inBPM: inAnalysis?.bpm,
@@ -101,12 +105,13 @@ struct Crossfader {
         )
         let tempoCompatible = bothRhythmic && rawMatch.compatible
 
-        // Select context-aware transition style (Bass-Swap, Beatmatch, Echo-Out, Ambient, Quick Cut).
+        // Select context-aware transition style (Bass-Swap, Beatmatch, Lush Echo-Out, Ambient).
         let decision = selectTransitionStyle(
             outgoing: outAnalysis,
             incoming: inAnalysis,
             bothRhythmic: bothRhythmic,
             tempoCompatible: tempoCompatible,
+            tempoRate: rawMatch.rate,
             context: context
         )
 
@@ -137,14 +142,15 @@ struct Crossfader {
             incoming: inAnalysis
         )
 
-        // Find where the incoming track should enter: always trims dead leading silence,
-        // and skips longer intros when a bar-aligned seam fits better without cutting vocals.
+        // Preserve natural intros for a lush runway; always trim dead leading silence,
+        // and only trim very long (>20s) intros while keeping 14s+ of musical build-in.
         let leadingSilence = inAnalysis?.leadingSilence ?? 0
         let connectionPoint = findConnectionPoint(
             outgoing: outAnalysis,
             incoming: inAnalysis,
             crossfadeDuration: crossfadeDuration,
-            context: context
+            context: context,
+            incomingFirstLyric: incomingFirstLyric
         )
 
         // Flag intro skip only when skipping meaningful musical intro beyond dead silence.
@@ -203,12 +209,14 @@ struct Crossfader {
         incoming: TrackAnalysis?,
         bothRhythmic: Bool,
         tempoCompatible: Bool,
+        tempoRate: Double,
         context: TransitionContext
     ) -> StyleDecision {
+        _ = context
         guard let out = outgoing, let inn = incoming else {
             return StyleDecision(
                 style: .ambientBlend,
-                reason: "missing analysis → safe ambient blend",
+                reason: "missing analysis → smooth ambient blend",
                 useTempoSync: false,
                 beatPhaseLock: false
             )
@@ -220,66 +228,71 @@ struct Crossfader {
         let inEnergetic = inMood == .energeticHappy || inMood == .energeticAngry
         let moodClash = outEnergetic != inEnergetic
         let keyScore = MixEngine.keyCompatibility(a: out, b: inn)
-        let energyDiff = abs(out.averageRMS - inn.averageRMS)
+        let tempoDelta = abs(tempoRate - 1.0)
 
         // 1. Free-time / Ballad / Acoustic (low beat confidence on either track):
-        // Never force time-stretching or beat-grid locking.
+        // Never force time-stretching or beat-grid locking; glide gently.
         if !bothRhythmic {
             if outEnergetic && !inEnergetic {
                 return StyleDecision(
                     style: .echoOut,
-                    reason: "free-time handoff from energetic track → reverb echo-out",
+                    reason: "energetic → calm free-time → lush atmospheric wash",
                     useTempoSync: false,
                     beatPhaseLock: false
                 )
             }
             return StyleDecision(
                 style: .ambientBlend,
-                reason: "low beat confidence (out=\(String(format: "%.2f", out.beatConfidence)), in=\(String(format: "%.2f", inn.beatConfidence))) → ambient blend",
+                reason: "free-time / acoustic (conf out=\(String(format: "%.2f", out.beatConfidence)), in=\(String(format: "%.2f", inn.beatConfidence))) → velvety ambient blend",
                 useTempoSync: false,
                 beatPhaseLock: false
             )
         }
 
-        // 2. Incompatible BPM (>15% even with harmonic ratios):
-        // Avoid distorted time-stretching; use Echo-Out or a crisp Quick Phrase Cut.
+        // 2. Incompatible BPM (> maxBpmAdjustment even at half/double-time):
+        // Never use a harsh 2–3s quick cut or metallic time-stretching; glide via
+        // an unhurried 9.5–12.5s lush atmospheric fade (or ambient blend for calm pairs).
         if !tempoCompatible {
-            if outEnergetic && inEnergetic && energyDiff < 0.12 && context == .automatic {
+            if !outEnergetic && !inEnergetic {
                 return StyleDecision(
-                    style: .quickPhraseCut,
-                    reason: "incompatible BPM + matching high energy → quick phrase cut",
+                    style: .ambientBlend,
+                    reason: "different tempos (calm pair) → unhurried ambient blend",
                     useTempoSync: false,
-                    beatPhaseLock: true
+                    beatPhaseLock: false
                 )
             }
             return StyleDecision(
                 style: .echoOut,
-                reason: "incompatible BPM → echo-out (no time-stretch)",
+                reason: "different tempos (>10%) → lush atmospheric wash (natural tempo)",
                 useTempoSync: false,
                 beatPhaseLock: false
             )
         }
 
-        // 3. Severe Harmonic Key Clash:
-        // Preserve original pitch (0 semitone), mask harmonic clash via rhythmic Echo-Out
-        // (reverb tail dissolves outgoing harmony, incoming drops cleanly on the bar line).
+        // 3. Harmonic Key Clash (< 0.35 on Camelot wheel):
+        // Dissolve harmonic tension over a silky warm LPF + subtle halo wash.
+        // Keep drums rhythmically locked when BPMs are close (<= 6%) so the wash stays cohesive.
         if keyScore < 0.35 {
+            let gentleLock = tempoDelta <= 0.06
             return StyleDecision(
                 style: .echoOut,
-                reason: "harmonic key clash (score=\(String(format: "%.2f", keyScore))) → rhythmic echo-out",
-                useTempoSync: false,
-                beatPhaseLock: true
+                reason: "harmonic distance (key=\(String(format: "%.2f", keyScore))) → silky warm wash",
+                useTempoSync: gentleLock,
+                beatPhaseLock: gentleLock
             )
         }
 
-        // 4. Both rhythmic, BPM & key compatible (including smooth calm→energetic builds):
-        // Choose Bass-Swap if both carry clear low-end, otherwise Beatmatch Blend.
+        // 4. Both rhythmic, BPM (<= 8%) & key compatible:
+        // Use Bass-Swap only for genuinely punchy, tight-tempo rhythmic pairs;
+        // otherwise use the transparent, velvety Beatmatch Blend.
         let outBass = Self.edgeBassEnergy(out, useEnd: true)
         let inBass = Self.edgeBassEnergy(inn, useEnd: false)
-        if outBass >= 0.28 && inBass >= 0.28 {
+        if out.beatConfidence >= 0.65 && inn.beatConfidence >= 0.65
+            && tempoDelta <= 0.06
+            && outBass >= 0.35 && inBass >= 0.35 {
             return StyleDecision(
                 style: .bassSwap,
-                reason: "beatmatch + low-end (bass out=\(String(format: "%.2f", outBass)), in=\(String(format: "%.2f", inBass))) → bass swap",
+                reason: "tight beatmatch + deep low-end (bass out=\(String(format: "%.2f", outBass)), in=\(String(format: "%.2f", inBass))) → smooth bass swap",
                 useTempoSync: true,
                 beatPhaseLock: true
             )
@@ -287,7 +300,7 @@ struct Crossfader {
 
         return StyleDecision(
             style: .beatmatchBlend,
-            reason: "rhythmic + BPM/key compatible (key=\(String(format: "%.2f", keyScore))\(moodClash ? ", energy-shift" : "")) → beatmatch blend",
+            reason: "rhythmic + BPM/key compatible (key=\(String(format: "%.2f", keyScore))\(moodClash ? ", energy-shift" : "")) → velvety beatmatch blend",
             useTempoSync: true,
             beatPhaseLock: true
         )
@@ -316,10 +329,10 @@ struct Crossfader {
     // MARK: - Tempo Match (beat-fit)
 
     /// Finds the incoming playback rate that beat-matches the outgoing track.
-    /// Tries the direct ratio plus harmonic targets (half/double-time, 3:2)
+    /// Tries the direct ratio plus exact octave ratios (half/double-time 2:1)
     /// and keeps the smallest adjustment within `maxAdjustment`.
-    /// Returns rate 1.0 + incompatible when nothing fits — the caller then
-    /// plays a short bar-aligned cut instead of a drifting blend.
+    /// Deliberately excludes 3:2 ratios because they create triplet polyrhythms
+    /// that feel rushed against 4/4 bars.
     static func computeTempoMatch(
         outBPM: Double?,
         inBPM: Double?,
@@ -328,11 +341,7 @@ struct Crossfader {
         guard let out = outBPM, out > 0, let inn = inBPM, inn > 0 else {
             return (1.0, true)
         }
-        let targets = [out, out * 2, out / 2, out * 1.5, out / 1.5]
-        // Start with the DIRECT ratio — its adjustment is exactly what the
-        // loop compares against, so with bestRate=1.0 the direct fit could
-        // never win (`adjust < bestAdjust` was false) and every blend silently
-        // played at natural tempo instead of beat-matched.
+        let targets = [out, out * 2.0, out / 2.0]
         let directRate = out / inn
         var bestRate: Double = (directRate > 0.25 && directRate < 4.0) ? directRate : 1.0
         var bestAdjust = abs(bestRate - 1.0)
@@ -470,49 +479,53 @@ struct Crossfader {
             outBar = 2.0  // default: assume 120 BPM
         }
 
-        // Responsive manual skip: fast, musical 3–5s handoff (1–2 bars when rhythmic).
+        // Silky manual skip: unhurried 5.5–7.5s glide (3–4 bars when rhythmic)
+        // so even manual Next / track-pick gives Track 1 plenty of room to resolve seamlessly.
         if context == .manualSkip {
             let minD = config.manualSkipMinDuration
             let maxD = config.manualSkipMaxDuration
             switch style {
             case .bassSwap, .beatmatchBlend, .quickPhraseCut:
+                let fourBars = outBar * 4.0
+                if fourBars >= minD && fourBars <= maxD { return fourBars }
+                let threeBars = outBar * 3.0
+                if threeBars >= minD && threeBars <= maxD { return threeBars }
                 let twoBars = outBar * 2.0
                 if twoBars >= minD && twoBars <= maxD { return twoBars }
-                let oneBar = outBar
-                if oneBar >= minD && oneBar <= maxD { return oneBar }
-                return min(maxD, max(minD, twoBars))
+                return min(maxD, max(minD, threeBars))
             case .echoOut:
-                return 3.5
+                return min(maxD, max(minD, 6.5))
             case .ambientBlend:
-                return 4.0
+                return min(maxD, max(minD, 7.0))
             }
         }
 
-        // Style-specific automatic durations
+        // Style-specific automatic durations — ALWAYS generous & unhurried (9.5–15s)
+        // so outgoing outro and incoming intro genuinely interlock without rushing Track 1.
         switch style {
         case .quickPhraseCut:
-            let cut = outBar + (config.dreamyBlends ? outBar * 0.5 : 0)
-            return min(4.5, max(2.0, cut))
+            return min(7.5, max(5.5, outBar * 3.0))
         case .echoOut:
-            // Enough room for the reverb tail to bloom and decay naturally
-            let echoDur = min(6.5, max(4.2, outBar * 2.0))
-            return echoDur
+            // Lush atmospheric wash: 9.5–12.5s (~4–6 bars) so outgoing stays warm
+            // and dissolves gently while incoming blooms underneath.
+            let bars = max(4.0, round(11.0 / max(1.0, outBar)))
+            return min(12.5, max(9.5, bars * outBar))
         case .ambientBlend:
-            return min(9.0, max(5.5, config.crossfadeDuration * (config.dreamyBlends ? 1.0 : 0.85)))
+            return min(13.5, max(10.5, config.crossfadeDuration))
         case .beatmatchBlend, .bassSwap:
             break
         }
 
         guard let fromAnalysis = from.analysis,
               let toAnalysis = to.analysis else {
-            return config.crossfadeDuration
+            return max(10.5, config.crossfadeDuration)
         }
 
         if !tempoCompatible {
-            return outBar + (config.dreamyBlends ? outBar : 0)
+            return min(12.5, max(9.5, config.crossfadeDuration * 0.95))
         }
 
-        let baseDuration = config.crossfadeDuration
+        let baseDuration = max(11.0, config.crossfadeDuration)
         let barInterval = outBar
 
         let fromEnergy = fromAnalysis.averageRMS
@@ -525,40 +538,27 @@ struct Crossfader {
         let slopeMatch = 1.0 - min(1.0, abs(outSlope - inSlope) * 5.0)
 
         var rawDuration: Double
-        if energyDiff > 0.15 {
-            // Large energy gap — shorter crossfade, less overlap time for jarring transition.
-            // Dreamy mode cuts less aggressively.
-            rawDuration = baseDuration * (config.dreamyBlends ? 0.85 : 0.65)
+        if energyDiff > 0.18 {
+            rawDuration = baseDuration * 0.92
         } else if slopeMatch > 0.8 && energyDiff < 0.08 {
-            // Energy levels AND trajectories match — longer crossfade for seamless blend
-            rawDuration = baseDuration * 1.25
+            rawDuration = baseDuration * 1.15
         } else {
             let compat = MixEngine.scoreCompatibility(a: fromAnalysis, b: toAnalysis)
-            if compat > 0.85 {
-                rawDuration = baseDuration * 1.3
-            } else {
-                let outHasVocals = fromAnalysis.hasVocals
-                let inHasVocals = toAnalysis.hasVocals
-                if inHasVocals && !outHasVocals {
-                    rawDuration = baseDuration * 1.15
-                } else {
-                    rawDuration = baseDuration
-                }
-            }
+            rawDuration = compat > 0.82 ? baseDuration * 1.18 : baseDuration
         }
 
-        // Quantize to whole bars on BOTH grids (minimum 2 outgoing bars).
-        // With tempo-match the incoming grid is stretched to the outgoing
-        // tempo, so snap the length until it lands near a bar line on each
-        // side. Dreamy blends stretch one extra bar, staying quantized.
-        let bars = max(2.0, round(rawDuration / barInterval))
+        // Quantize to whole bars on BOTH grids, clamped to [10.0s, 15.0s] so blends are
+        // always luxuriously smooth and never over-stretched or truncated.
+        let bars = max(2.0, round(rawDuration / max(1.0, barInterval)))
         var bestBars = bars
         if let inBPM = toAnalysis.bpm, inBPM > 0, tempoRate > 0 {
             let inBar = 240.0 / (inBPM * tempoRate)
             var bestErr = Double.greatestFiniteMagnitude
-            let lo = max(2, Int(bars) - 2)
-            for n in lo...(Int(bars) + 4) {
-                let inBars = Double(n) * barInterval / inBar
+            let lo = max(2, Int(bars) - 1)
+            for n in lo...(Int(bars) + 2) {
+                let candidateSec = Double(n) * barInterval
+                guard candidateSec >= 9.5 && candidateSec <= 15.5 else { continue }
+                let inBars = candidateSec / inBar
                 let err = abs(inBars - inBars.rounded())
                 if err < bestErr - 0.001
                     || (abs(err - bestErr) <= 0.001 && abs(Double(n) - bars) < abs(bestBars - bars)) {
@@ -566,12 +566,8 @@ struct Crossfader {
                     bestBars = Double(n)
                 }
             }
-            // Don't stretch absurdly far chasing the incoming grid.
-            if bestBars * barInterval > rawDuration * 2.0 + barInterval {
-                bestBars = bars
-            }
         }
-        return bestBars * barInterval + (config.dreamyBlends ? barInterval : 0)
+        return min(15.0, max(10.0, bestBars * barInterval))
     }
 
     /// Energy slope: positive = rising, negative = falling.
@@ -595,138 +591,67 @@ struct Crossfader {
         return second - first
     }
 
-    // MARK: - Energy-Matched Entry Point
+    // MARK: - Natural-Intro Entry Point
 
-    /// Where the incoming track should start so its opening energy meets the
-    /// outgoing ending — ideally a slight build, never a hard drop. Always trims
-    /// dead leading silence (`incoming.leadingSilence`); skips longer intros only
-    /// when a bar-aligned seam fits better without ever cutting into vocals.
+    /// Determines where the incoming track enters during the blend.
+    ///
+    /// Apple AutoMix philosophy: **preserve the song's natural opening intro** so
+    /// the incoming instrumental gently blooms underneath the outgoing outro for
+    /// 10–14 seconds instead of abruptly jumping into a loud mid-intro bar.
+    ///
+    /// - Always trims dead leading silence (`incoming.leadingSilence`).
+    /// - Only trims unusually long instrumental intros (> 20s before first vocal)
+    ///   and ALWAYS preserves at least `max(crossfadeDuration + 4.0, 14.0)` seconds
+    ///   of musical runway before the incoming singer starts.
     private func findConnectionPoint(
         outgoing: TrackAnalysis?,
         incoming: TrackAnalysis?,
         crossfadeDuration: Double,
-        context: TransitionContext = .automatic
+        context: TransitionContext = .automatic,
+        incomingFirstLyric: Double? = nil
     ) -> Double {
+        _ = outgoing
         guard let incoming else { return 0 }
-        let silenceFloor = min(incoming.leadingSilence, max(0, incoming.duration * 0.2))
+        let silenceFloor = min(incoming.leadingSilence, max(0, incoming.duration * 0.15))
 
-        // On manual skip, keep the natural start (just trim dead leading silence)
-        // so the user hears the song they clicked from the beginning.
+        // On manual skip, always start from the natural opening (just trim dead silence).
         if context == .manualSkip {
             return silenceFloor
         }
 
-        let vocalPoint = max(
-            silenceFloor,
-            findVocalConnectionPoint(
-                outgoing: outgoing,
-                incoming: incoming,
-                crossfadeDuration: crossfadeDuration
-            )
-        )
-        guard let out = outgoing,
-              !out.energyProfile.isEmpty,
-              !incoming.energyProfile.isEmpty else { return vocalPoint }
+        // Only consider trimming if the incoming track has a genuinely LONG intro
+        // (> ~22s) so we still leave a generous 14+ second musical intro runway
+        // overlapping smoothly under the outgoing outro.
+        let desiredIntroRunway = max(crossfadeDuration + 4.0, 14.0)
+        let trimTriggerThreshold = silenceFloor + desiredIntroRunway + 6.0
 
-        let outEnd = Self.segmentAverage(out.energyProfile, suffix: 24)
-        let target = outEnd + MixTuning.energyBuildDelta
-        let profile = incoming.energyProfile
-        let sampleDuration = incoming.duration / Double(max(1, profile.count))
-        let cap = min(incoming.duration * 0.35, 45.0)
-
-        func localEnergy(at time: Double) -> Float {
-            let begin = max(0, min(profile.count - 1, Int(time / max(sampleDuration, 0.0001))))
-            let length = max(1, Int(2.0 / max(sampleDuration, 0.0001)))
-            let end = min(profile.count, begin + length)
-            guard begin < end else { return 0 }
-            return profile[begin..<end].reduce(0, +) / Float(end - begin)
+        // Prefer exact lyric onset when `.clarc` / `.lrc` is present and sensible;
+        // otherwise fall back ONLY to a detected low-energy `introRegion`.
+        let reliableIntroEnd: Double
+        if let lyricStart = incomingFirstLyric,
+           lyricStart > silenceFloor + 2.0,
+           incoming.duration > 0,
+           lyricStart < incoming.duration * 0.45 {
+            reliableIntroEnd = lyricStart
+        } else if let intro = incoming.introRegion,
+                  intro.end > trimTriggerThreshold,
+                  incoming.duration > 0,
+                  intro.end < incoming.duration * 0.35 {
+            reliableIntroEnd = intro.end
+        } else {
+            return silenceFloor
         }
 
-        func localSlope(at time: Double) -> Double {
-            let window = max(2, profile.count / 40)
-            let center = max(0, min(profile.count - 1, Int(time / max(sampleDuration, 0.0001))))
-            let lo = max(0, center - window)
-            let hi = min(profile.count - 1, center + window)
-            return Double(profile[hi]) - Double(profile[lo])
+        guard reliableIntroEnd > trimTriggerThreshold else {
+            return silenceFloor
         }
 
-        func vocalLevel(at time: Double) -> Float {
-            guard !incoming.vocalActivity.isEmpty else { return 0 }
-            let index = max(0, min(incoming.vocalActivity.count - 1,
-                Int(time / max(1, incoming.duration) * Double(incoming.vocalActivity.count))))
-            return incoming.vocalActivity[index]
-        }
-
-        let outSlope = Self.energySlope(out.energyProfile, at: .end)
-        let slopeScale = max(abs(outSlope), 0.001)
-        let moodBonus = (MusicMood.from(analysis: out) == MusicMood.from(analysis: incoming)) ? 0.05 : 0
-
-        // Mood-aware seam score: energy fit * level + slope-direction fit * ramp.
-        func entryScore(_ time: Double) -> Double {
-            let fit = Self.seamEnergyFit(incoming: localEnergy(at: time), target: target)
-            let inSlope = localSlope(at: time)
-            let slopeFit = 1.0 - min(1.0, abs((outSlope / slopeScale) - (inSlope / max(abs(inSlope), 0.001))) / 2.0)
-            let vocalCost = Double(vocalLevel(at: time)) * 0.08
-            let skipCost = min(0.03, (max(0, time - silenceFloor) / max(cap, 1)) * 0.03)
-            return fit * 0.7 + slopeFit * 0.3 + moodBonus - vocalCost - skipCost
-        }
-
-        // Signature Apple AutoMix intro cueing:
-        // If the incoming track has a long instrumental/sparse intro before the
-        // first vocal (e.g. > crossfadeDuration + 4s), cue into the bar right
-        // before `firstVocalTime - crossfadeDuration` so the groove builds under
-        // the outgoing track and the incoming vocal lands cleanly as the blend finishes.
-        var firstVocalTime = incoming.vocalOnsetTimestamps.first ?? 0.0
-        if firstVocalTime <= 0, !incoming.vocalActivity.isEmpty, incoming.duration > 0 {
-            for (i, v) in incoming.vocalActivity.enumerated() where v > 0.35 {
-                firstVocalTime = Double(i) * (incoming.duration / Double(incoming.vocalActivity.count))
-                break
-            }
-        }
-        if firstVocalTime > silenceFloor + crossfadeDuration + 4.0 {
-            let targetEntry = max(silenceFloor, firstVocalTime - crossfadeDuration)
-            let snappedEntry = Self.snapToBarBefore(targetEntry, bars: incoming.barTimestamps)
-            let maxSkip = min(incoming.duration * 0.30, 35.0)
-            let clamped = min(snappedEntry, maxSkip)
-            if clamped > silenceFloor + 1.5 {
-                return clamped
-            }
-        }
-
-        // Keep the natural intro (after dead silence) only when it already fits tightly.
-        let naturalScore = entryScore(silenceFloor)
-        guard naturalScore < 0.82 else { return silenceFloor }
-
-        var candidates = incoming.barTimestamps.filter { $0 > silenceFloor + 0.75 && $0 <= cap }
-        if candidates.isEmpty {
-            var point = silenceFloor + 2.0
-            while point <= cap {
-                candidates.append(point)
-                point += 2.0
-            }
-        }
-        if vocalPoint > silenceFloor + 0.75 {
-            candidates.append(vocalPoint)
-        }
-
-        var bestPoint: Double = silenceFloor
-        var bestScore = naturalScore
-        for point in candidates {
-            var score = entryScore(point)
-            if abs(point - vocalPoint) < 0.05 { score += 0.08 }
-            if score > bestScore + 0.0001 {
-                bestScore = score
-                bestPoint = point
-            }
-        }
-        // Never enter past the first vocal onset.
-        if firstVocalTime > 0, bestPoint > firstVocalTime {
-            bestPoint = min(vocalPoint, max(silenceFloor, firstVocalTime - 1.0))
-        }
-        guard bestScore >= 0.58, bestPoint > silenceFloor + 0.5 else {
-            return max(silenceFloor, min(vocalPoint, firstVocalTime > 0 ? max(silenceFloor, firstVocalTime - 1.0) : vocalPoint))
-        }
-        return max(silenceFloor, bestPoint)
+        let targetEntry = max(silenceFloor, reliableIntroEnd - desiredIntroRunway)
+        let snapped = Self.snapToBarBefore(targetEntry, bars: incoming.barTimestamps)
+        let maxSkip = min(incoming.duration * 0.25, 28.0)
+        let clamped = min(max(silenceFloor, snapped), maxSkip)
+        // Only trim if we're shaving at least 3.0s of excess intro; otherwise keep intact.
+        return (clamped > silenceFloor + 3.0) ? clamped : silenceFloor
     }
 
     /// 1.0 when the incoming level sits on the target; drops cost more than

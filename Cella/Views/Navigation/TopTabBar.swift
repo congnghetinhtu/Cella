@@ -404,8 +404,9 @@ struct AlbumPill: View {
             guard gradientTimer == nil else { return }
             gradientTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
                 withAnimation(.linear(duration: 0.05)) {
-                    gradientAngle += 3
-                    if gradientAngle >= 360 { gradientAngle = 0 }
+                    // Increment monotonically — wrapping 360→0 inside withAnimation
+                    // caused a 50ms backward spin glitch every loop.
+                    gradientAngle += 2.5
                 }
             }
         } else {
@@ -710,6 +711,7 @@ struct AlbumSongsPopover: View {
             }
             .padding(6)
         }
+        .scrollIndicators(.hidden)
         .frame(width: 272, height: 272)
     }
 
@@ -730,7 +732,7 @@ struct AlbumSongsPopover: View {
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(theme.textSecondary)
                                 .frame(width: 18, alignment: .trailing)
-                            Text(track.fileName)
+                            Text(track.trackTitle)
                                 .font(.system(size: 12))
                                 .foregroundStyle(isCurrent ? theme.dotActive : theme.textPrimary)
                                 .lineLimit(1)
@@ -747,6 +749,7 @@ struct AlbumSongsPopover: View {
             }
             .padding(6)
         }
+        .scrollIndicators(.hidden)
         .frame(width: 272, height: 272)
     }
 }
@@ -882,6 +885,13 @@ struct NowPlayingBar: View {
         }
         return false
     }
+    private var isCurrentTrackClarc: Bool {
+        guard let track = viewModel.mixQueue?.currentTrack else { return false }
+        if let url = viewModel.currentLyricsTrackURL, url == track.url {
+            return viewModel.currentLyricsIsClarc
+        }
+        return viewModel.hasClarcLyric(for: track)
+    }
     private var hasQualityPills: Bool {
         viewModel.qualityPillsVisible && (viewModel.currentAudioMetadata?.hasData == true)
     }
@@ -932,6 +942,12 @@ struct NowPlayingBar: View {
             }
             .onChange(of: viewModel.currentLyricsTrackURL) { _, _ in
                 if hasLyricSupported && viewModel.playerState == .playing { triggerLyricBadgeIfNeeded() }
+            }
+            .onChange(of: viewModel.currentLyricsIsClarc) { _, isClarc in
+                if isClarc && hasLyricSupported && viewModel.playerState == .playing {
+                    hideQualityPills()
+                    triggerLyricBadgeIfNeeded(force: true)
+                }
             }
             .onChange(of: viewModel.playerState) { old, new in
                 if new == .playing && old == .autoMix {
@@ -1028,8 +1044,13 @@ struct NowPlayingBar: View {
                     .foregroundStyle(theme.textSecondary)
 
                 if lyricBadgeVisible {
-                    lyricSupportedBadge
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if isCurrentTrackClarc {
+                        clarcLyricBadge
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    } else {
+                        lyricSupportedBadge
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
 
                 if hasQualityPills, let metadata = viewModel.currentAudioMetadata {
@@ -1159,6 +1180,67 @@ struct NowPlayingBar: View {
         OrbMixBadge(theme: theme)
     }
 
+    // MARK: - Clarc Lyric Badge (Bright Metro Glass — sibling of Lyric Supported)
+
+    /// Signature Metro Glass badge for tracks backed by Cella's native CLARC/1
+    /// format. Keeps the exact luminous clarity and glass sheen of
+    /// `lyricSupportedBadge`, elevated with a 3-stop jewel halo gradient
+    /// (`haloPrimary → haloSecondary → haloAccent`) and the Clarc `sparkles` emblem.
+    private var clarcLyricBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(.white)
+            Text("Clarc Lyric")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.28), radius: 1, y: 0.5)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            Capsule()
+                .fill(
+                    LinearGradient(
+                        colors: [theme.haloPrimary, theme.haloSecondary, theme.haloAccent],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .overlay(
+                    Rectangle()
+                        .fill(
+                            AngularGradient(
+                                colors: [
+                                    .clear, .clear,
+                                    .white.opacity(0.28),
+                                    .clear, .clear,
+                                    .white.opacity(0.18),
+                                    .clear, .clear
+                                ],
+                                center: .center,
+                                angle: .degrees(gradientAngle)
+                            )
+                        )
+                        .blendMode(.overlay)
+                )
+                .overlay(
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.32), .white.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .center
+                            )
+                        )
+                        .allowsHitTesting(false)
+                )
+        )
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.38), lineWidth: 1))
+        .shadow(color: theme.haloPrimary.opacity(0.5), radius: 6)
+    }
+
     // MARK: - Lyric Supported Badge
 
     private var lyricSupportedBadge: some View {
@@ -1244,8 +1326,9 @@ struct NowPlayingBar: View {
             guard gradientTimer == nil else { return }
             gradientTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
                 withAnimation(.linear(duration: 0.05)) {
-                    gradientAngle += 3
-                    if gradientAngle >= 360 { gradientAngle = 0 }
+                    // Increment monotonically — wrapping 360→0 inside withAnimation
+                    // caused a 50ms backward spin glitch every loop.
+                    gradientAngle += 2.5
                 }
             }
         } else {
