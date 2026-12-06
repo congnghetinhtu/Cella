@@ -60,19 +60,32 @@ struct CrossfadeParams: Sendable {
     /// Gain compensation for outgoing track (1.0 = no change).
     let outgoingGainCompensation: Double
 
-    /// Incoming playback rate during the blend (1.0 = natural tempo).
-    /// Computed from outgoing/incoming BPM (harmonic-aware); applied to the
-    /// incoming timePitch node only when beat-sync is active, then glided back to 1.0.
+    /// Tempo ratio (incoming playback rate at blend start; 1.0 = natural tempo).
+    /// Computed from outgoing/incoming BPM (harmonic-aware). When beat-sync is
+    /// active both decks glide a shared master tempo so the incoming lands on 1.0.
     let tempoRate: Double
 
     /// False when the BPM gap fits no direct or harmonic ratio within
     /// `maxBpmAdjustment`, or when beat confidence is too low to beatmatch.
     let tempoCompatible: Bool
+
+    /// Outgoing deck target rate across the audible body of a pitch-locked
+    /// Fast → Slow blend (`1.0` = disabled / normal speed).
+    let outgoingWindDownBodyRate: Double
+
+    /// Deepest outgoing target rate reached in the receding outro tail
+    /// (`1.0` = disabled). Executed via pitch-locked `AVAudioUnitTimePitch`
+    /// (`pitch = 0`, high spectral overlap) under warm LPF + reverb wash.
+    let outgoingWindDownTailRate: Double
 }
 
 /// Renders crossfade buffers with tempo alignment, vocal-aware EQ, and context-aware DJ styles.
 struct Crossfader {
     let config: AudioConfig
+
+    /// Beatmatch Only mode: force `.beatmatchBlend`, beatPhaseLock, tempo sync
+    /// regardless of BPM/key/confidence. Set by `PlayerViewModel`.
+    var beatmatchOnly: Bool = false
 
     init(config: AudioConfig = .standard) {
         self.config = config
@@ -97,23 +110,31 @@ struct Crossfader {
         let bothRhythmic = outConf >= config.minBeatConfidenceForSync && inConf >= config.minBeatConfidenceForSync
 
         // Tempo match FIRST: only beat-sync when both tracks have crisp, reliable beats
-        // and fall within a musical ±8% window (direct or 2:1 octave ratio).
+        // and fall within `config.maxBpmAdjustment` (direct or 2:1 octave ratio).
         let rawMatch = Self.computeTempoMatch(
             outBPM: outAnalysis?.bpm,
             inBPM: inAnalysis?.bpm,
             maxAdjustment: config.maxBpmAdjustment
         )
-        let tempoCompatible = bothRhythmic && rawMatch.compatible
+        // Beatmatch Only: force full beatmatch regardless of BPM/key/confidence.
+        let tempoCompatible = beatmatchOnly ? true : (bothRhythmic && rawMatch.compatible)
 
         // Select context-aware transition style (Bass-Swap, Beatmatch, Lush Echo-Out, Ambient).
-        let decision = selectTransitionStyle(
-            outgoing: outAnalysis,
-            incoming: inAnalysis,
-            bothRhythmic: bothRhythmic,
-            tempoCompatible: tempoCompatible,
-            tempoRate: rawMatch.rate,
-            context: context
-        )
+        let decision: StyleDecision = beatmatchOnly
+            ? StyleDecision(
+                style: .beatmatchBlend,
+                reason: "Beatmatch Only",
+                useTempoSync: true,
+                beatPhaseLock: true
+            )
+            : selectTransitionStyle(
+                outgoing: outAnalysis,
+                incoming: inAnalysis,
+                bothRhythmic: bothRhythmic,
+                tempoCompatible: tempoCompatible,
+                tempoRate: rawMatch.rate,
+                context: context
+            )
 
         let effectiveTempoRate = decision.useTempoSync ? rawMatch.rate : 1.0
 
@@ -162,18 +183,33 @@ struct Crossfader {
             incoming: inAnalysis
         )
 
+        // When tempo sync cannot bridge a Fast → Slow gap, let Track 1 ease down
+        // cleanly at its original pitch (`pitch = 0`) under LPF + reverb rather
+        // than leaving an abrupt BPM cliff.
+        let windDown = computeOutgoingWindDownRates(
+            outgoing: outAnalysis,
+            incoming: inAnalysis,
+            beatPhaseLock: decision.beatPhaseLock,
+            style: decision.style,
+            context: context
+        )
+        let finalReason = windDown.tailRate < 0.985
+            ? "\(decision.reason) + pitch-locked wind-down → \(Int((windDown.tailRate * 100).rounded()))%"
+            : decision.reason
+
         // Build rich transition log
         let transitionLog = TransitionLog(
             fromTrack: outgoing.url,
             toTrack: incoming.url,
             crossfadeDuration: crossfadeDuration,
             style: decision.style,
-            reason: decision.reason,
+            reason: finalReason,
             tempoRate: effectiveTempoRate,
+            outgoingWindDownRate: windDown.tailRate,
             incomingEntryTime: connectionPoint,
             outBeatConfidence: outConf,
             inBeatConfidence: inConf,
-            bpmAdjusted: abs(effectiveTempoRate - 1.0) > 0.001,
+            bpmAdjusted: abs(effectiveTempoRate - 1.0) > 0.001 || windDown.tailRate < 0.985,
             keyCorrected: false,
             vocalDuckingApplied: vocalStrategy != .standard
         )
@@ -182,7 +218,7 @@ struct Crossfader {
             duration: crossfadeDuration,
             crossfadeStart: crossfadeStart,
             style: decision.style,
-            styleReason: decision.reason,
+            styleReason: finalReason,
             beatPhaseLock: decision.beatPhaseLock,
             vocalStrategy: vocalStrategy,
             transitionLog: transitionLog,
@@ -191,8 +227,85 @@ struct Crossfader {
             incomingGainCompensation: inGain,
             outgoingGainCompensation: outGain,
             tempoRate: effectiveTempoRate,
-            tempoCompatible: tempoCompatible
+            tempoCompatible: tempoCompatible,
+            outgoingWindDownBodyRate: windDown.bodyRate,
+            outgoingWindDownTailRate: windDown.tailRate
         )
+    }
+
+    /// Computes target outgoing pitch-locked deceleration rates for unlocked Fast → Slow
+    /// transitions so Track 1 eases naturally toward Track 2's tempo without shifting pitch.
+    private func computeOutgoingWindDownRates(
+        outgoing: TrackAnalysis?,
+        incoming: TrackAnalysis?,
+        beatPhaseLock: Bool,
+        style: TransitionStyle,
+        context: TransitionContext
+    ) -> (bodyRate: Double, tailRate: Double) {
+        guard !beatPhaseLock,
+              style == .echoOut || style == .ambientBlend,
+              let out = outgoing,
+              let outBPM = out.bpm, outBPM > 0 else {
+            return (1.0, 1.0)
+        }
+
+        let minConfidence: Float = (style == .ambientBlend)
+            ? max(0.50, config.minBeatConfidenceForSync)
+            : config.minBeatConfidenceForSync
+        guard out.beatConfidence >= minConfidence else {
+            return (1.0, 1.0)
+        }
+
+        // Pick the closest slower target ratio (preferring 2:1 double-time alignment when
+        // Track 2 sits around half tempo so minimal stretching bridges the groove cleanly).
+        let idealRatio: Double
+        if let inBPM = incoming?.bpm, inBPM > 0 {
+            var candidates: [Double] = []
+            if inBPM < outBPM / 1.04 {
+                candidates.append(inBPM / outBPM)
+            }
+            let inRhythmic = (incoming?.beatConfidence ?? 0) >= config.minBeatConfidenceForSync
+            let doubleTime = inBPM * 2.0
+            if inRhythmic, doubleTime < outBPM / 1.04 {
+                candidates.append(doubleTime / outBPM)
+            }
+            // Only activate when Track 1 is actually faster than Track 2.
+            guard let bestRatio = candidates.max() else {
+                return (1.0, 1.0)
+            }
+            idealRatio = bestRatio
+        } else if style == .echoOut {
+            // Beatless calm/ambient incoming intro after a fast track: gentle 10% ease-out.
+            idealRatio = 0.90
+        } else {
+            return (1.0, 1.0)
+        }
+
+        let bodyFloor: Double
+        let tailFloor: Double
+        switch (style, context) {
+        case (.echoOut, .automatic):
+            bodyFloor = Double(config.windDownBodyMinRate)
+            tailFloor = Double(config.windDownTailMinRate)
+        case (.echoOut, .manualSkip):
+            bodyFloor = 0.92
+            tailFloor = 0.88
+        case (.ambientBlend, .automatic):
+            bodyFloor = 0.94
+            tailFloor = 0.90
+        case (.ambientBlend, .manualSkip):
+            bodyFloor = 0.95
+            tailFloor = 0.92
+        default:
+            return (1.0, 1.0)
+        }
+
+        let bodyRate = min(1.0, max(bodyFloor, idealRatio))
+        let tailRate = min(bodyRate, max(tailFloor, idealRatio))
+        guard bodyRate <= 0.985 || tailRate <= 0.985 else {
+            return (1.0, 1.0)
+        }
+        return (bodyRate, tailRate)
     }
 
     // MARK: - Context-Aware Transition Style Selection
@@ -263,7 +376,7 @@ struct Crossfader {
             }
             return StyleDecision(
                 style: .echoOut,
-                reason: "different tempos (>10%) → lush atmospheric wash (natural tempo)",
+                reason: "different tempos (beyond sync range) → lush atmospheric wash (natural tempo)",
                 useTempoSync: false,
                 beatPhaseLock: false
             )
@@ -500,8 +613,10 @@ struct Crossfader {
             }
         }
 
-        // Style-specific automatic durations — ALWAYS generous & unhurried (9.5–15s)
-        // so outgoing outro and incoming intro genuinely interlock without rushing Track 1.
+        // Style-specific automatic durations — generous & unhurried where the style
+        // needs it (echoOut / ambient), tight where it doesn't (beatmatch blends).
+        // Beatmatch blends use a FLEXIBLE [6.0s, 24.0s] window so long intros / outro
+        // tails / extended mixes get runway while clean same-groove handoffs stay tight.
         switch style {
         case .quickPhraseCut:
             return min(7.5, max(5.5, outBar * 3.0))
@@ -518,11 +633,13 @@ struct Crossfader {
 
         guard let fromAnalysis = from.analysis,
               let toAnalysis = to.analysis else {
-            return max(10.5, config.crossfadeDuration)
+            return min(config.maxCrossfadeDuration, max(config.minCrossfadeDuration, config.crossfadeDuration))
         }
 
         if !tempoCompatible {
-            return min(12.5, max(9.5, config.crossfadeDuration * 0.95))
+            // Flexible unhurried wash: no harsh quick cut, no metallic stretch —
+            // generous enough for any groove gap, tight enough to stay musical.
+            return min(config.maxCrossfadeDuration, max(config.minCrossfadeDuration, config.crossfadeDuration * 0.95))
         }
 
         let baseDuration = max(11.0, config.crossfadeDuration)
@@ -547,8 +664,9 @@ struct Crossfader {
             rawDuration = compat > 0.82 ? baseDuration * 1.18 : baseDuration
         }
 
-        // Quantize to whole bars on BOTH grids, clamped to [10.0s, 15.0s] so blends are
-        // always luxuriously smooth and never over-stretched or truncated.
+        // Quantize to whole bars on BOTH grids, clamped to a FLEXIBLE [6.0s, 24.0s]
+        // window so Beatmatch blends stretch for long intros / outro tails / extended
+        // mixes (runway) while never over-stretching or truncating a handoff.
         let bars = max(2.0, round(rawDuration / max(1.0, barInterval)))
         var bestBars = bars
         if let inBPM = toAnalysis.bpm, inBPM > 0, tempoRate > 0 {
@@ -557,7 +675,7 @@ struct Crossfader {
             let lo = max(2, Int(bars) - 1)
             for n in lo...(Int(bars) + 2) {
                 let candidateSec = Double(n) * barInterval
-                guard candidateSec >= 9.5 && candidateSec <= 15.5 else { continue }
+                guard candidateSec >= config.minCrossfadeDuration && candidateSec <= config.maxCrossfadeDuration else { continue }
                 let inBars = candidateSec / inBar
                 let err = abs(inBars - inBars.rounded())
                 if err < bestErr - 0.001
@@ -567,7 +685,7 @@ struct Crossfader {
                 }
             }
         }
-        return min(15.0, max(10.0, bestBars * barInterval))
+        return min(config.maxCrossfadeDuration, max(config.minCrossfadeDuration, bestBars * barInterval))
     }
 
     /// Energy slope: positive = rising, negative = falling.

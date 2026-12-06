@@ -19,9 +19,21 @@ struct CellaView: View {
             screenStage
 
             HStack(spacing: 14) {
+                // Beatmatch Only pill — before the playing pill, shown when active.
+                if viewModel.beatmatchOnly {
+                    BeatmatchOnlyPill()
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 NowPlayingBar(viewModel: viewModel, selectedTab: .constant(.cella))
                 AlbumPill(viewModel: viewModel)
+                // Next Up appears when the Album pill is toggled open.
+                if viewModel.albumPickerVisible {
+                    NextUpPill(viewModel: viewModel)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
             }
+            .animation(.smooth(duration: 0.3), value: viewModel.albumPickerVisible)
+            .animation(.smooth(duration: 0.3), value: viewModel.beatmatchOnly)
 
             // Fixed bottom slot beneath the playing bar so appearing/dismissing
             // the LRC → Clarc pill never shifts NowPlayingBar or the 21:9 screen.
@@ -103,6 +115,108 @@ struct CellaView: View {
         }
     }
 
+}
+
+// MARK: - Beatmatch Only Pill
+
+/// Shown before the playing pill when Beatmatch Only is active
+/// (hold B 3s; tap B again to turn off). Only Beatmatch Blend transitions.
+private struct BeatmatchOnlyPill: View {
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+            Text("Beatmatch Only")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .frame(height: 30)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(
+            Capsule().fill(
+                LinearGradient(
+                    colors: [theme.dotActive, theme.haloSecondary],
+                    startPoint: .leading, endPoint: .trailing
+                )
+            )
+        )
+        .aeroGloss(radius: 999, opacity: 0.12)
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.3), lineWidth: 1))
+        .shadow(color: theme.dotActive.opacity(0.5), radius: 6)
+        .contentShape(Capsule())
+    }
+}
+
+// MARK: - Next Up Pill
+
+/// Shows which song will play next — a song armed onto the 21:9 stage wins,
+/// otherwise the natural next in queue order. Never reorders the album.
+private struct NextUpPill: View {
+    var viewModel: PlayerViewModel
+    @Environment(\.theme) private var theme
+
+    private var next: TrackAsset? { viewModel.nextUpTrack }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(theme.dotInactiveDeep)
+                Image(systemName: "arrow.right.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.dotActive)
+            }
+            .frame(width: 26, height: 26)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Next")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
+                Text(next?.trackTitle ?? "—")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 160, alignment: .leading)
+                if let next, !next.displayArtist.isEmpty {
+                    Text(next.displayArtist)
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(theme.dotActive.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 160, alignment: .leading)
+                }
+            }
+            // Ready badge: only for the single upcoming song, once it's analyzed.
+            if next?.analysis != nil { readyBadge }
+        }
+        .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
+        .frame(height: 36)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Capsule().fill(.white.opacity(0.16)))
+        .aeroGloss(radius: 999, opacity: 0.08)
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+        .contentShape(Capsule())
+    }
+
+    /// "Ready" badge — upcoming song has cached analysis ready for transition matching.
+    private var readyBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 7, weight: .bold))
+            Text("Ready").font(.system(size: 8, weight: .bold, design: .monospaced))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(Capsule().fill(theme.dotActive.opacity(0.85)))
+    }
 }
 
 // MARK: - Right Volume Rail (mirrors the left status dots)

@@ -8,6 +8,8 @@ struct EnhancedLRCView: View {
     @ObservedObject var viewModel: EnhancedLRCViewModel
     @Binding var pendingAudioURL: URL?
     @Binding var hasAudio: Bool
+    /// Cella player — source of the currently playing / paused song.
+    var cellaPlayer: PlayerViewModel?
     @Environment(\.theme) private var theme
     @State private var keyMonitor: Any?
     @State private var isLoading = false
@@ -243,6 +245,20 @@ struct EnhancedLRCView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle(prominent: true))
+
+            // Add the song currently playing / paused in the Cella tab.
+            if currentCellaSongURL != nil {
+                Button {
+                    addCurrentCellaSong()
+                } label: {
+                    Label("Add Current Song", systemImage: "music.note")
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(AeroButtonStyle(prominent: false))
+                .help("Add the song currently playing or paused in the Cella tab")
+            }
 
             if !viewModel.trackName.isEmpty {
                 VStack(alignment: .leading, spacing: 1) {
@@ -1071,6 +1087,23 @@ struct EnhancedLRCView: View {
     }
 
     // MARK: - Helpers
+
+    /// Currently playing or paused song in the Cella tab, if any.
+    private var currentCellaSongURL: URL? {
+        guard let player = cellaPlayer, let track = player.mixQueue?.currentTrack else { return nil }
+        // Only when actually playing or paused (not idle / not a fresh load).
+        guard player.playerState == .playing || player.playerState == .paused || player.playerState == .autoMix else { return nil }
+        return track.url
+    }
+
+    /// Loads the Cella tab's currently playing / paused song into the lyric studio.
+    private func addCurrentCellaSong() {
+        guard let url = currentCellaSongURL else { return }
+        Task {
+            await viewModel.loadAudio(from: url)
+            hasAudio = viewModel.currentTrackURL != nil
+        }
+    }
 
     private func openFilePicker() {
         let panel = NSOpenPanel()

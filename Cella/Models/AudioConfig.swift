@@ -27,6 +27,18 @@ struct AudioConfig {
     /// Default crossfade duration in seconds (~4–6 bars for unhurried Apple AutoMix runway).
     var crossfadeDuration: Double = 12.0
 
+    /// Minimum crossfade duration in seconds — tight Beatmatch handoffs never go below.
+    var minCrossfadeDuration: Double = 12.0
+
+    /// Maximum crossfade duration in seconds — long intros / outro tails / extended mixes
+    /// never exceed. Beatmatch blends live inside this flexible window.
+    var maxCrossfadeDuration: Double = 30.0
+
+    /// Generous crossfade estimate for fallback arming math, clamped into the flexible window.
+    var generousCrossfadeEstimate: Double {
+        min(maxCrossfadeDuration, max(minCrossfadeDuration, crossfadeDuration * 2.0))
+    }
+
     /// Order the queue so every handoff starts where the previous track ends
     /// (a slight build is ideal, hard drops are penalised).
     var energyArcOrdering: Bool = true
@@ -36,9 +48,10 @@ struct AudioConfig {
     var dreamyBlends: Bool = true
 
     /// Maximum allowed BPM adjustment as a percentage (0.0–1.0).
-    /// ±10% stays clean on AVAudioUnitTimePitch (pitch=0) while keeping close-tempo
-    /// tracks rhythmically locked; larger gaps use a silky natural-tempo atmospheric wash.
-    var maxBpmAdjustment: Double = 0.10
+    /// The master-tempo glide splits the stretch across both decks (the incoming
+    /// enters at full ratio while quiet and lands on 1.0), so ±12% stays clean on
+    /// pitch-locked AVAudioUnitTimePitch; larger gaps use a natural-tempo wash.
+    var maxBpmAdjustment: Double = 0.12
 
     /// Number of concurrent analysis operations.
     var maxConcurrentAnalysis: Int = 3
@@ -104,6 +117,21 @@ struct AudioConfig {
 
     /// Peak wet/dry mix (0–100) for subtle airy Echo-Out halo on outgoing track.
     var echoOutMaxWetMix: Float = 28.0
+
+    /// Minimum outgoing playback rate during the audible body of a pitch-locked
+    /// Fast → Slow transition (0.90 = −10% with pitch=0, transparent & artifact-free).
+    var windDownBodyMinRate: Float = 0.90
+
+    /// Deepest outgoing playback rate allowed during the receding fade-out tail
+    /// of an automatic Fast → Slow blend (0.84 = −16% under LPF + reverb wash, pitch=0).
+    var windDownTailMinRate: Float = 0.84
+
+    /// Warm low-pass cutoff target (Hz) during a pitch-locked tempo wind-down so
+    /// high-frequency time-stretch partials dissolve cleanly inside the filter wash.
+    var windDownLowPassEndHz: Float = 2200.0
+
+    /// Peak wet/dry reverb mix (0–100) during a pitch-locked wind-down tail.
+    var windDownMaxWetMix: Float = 34.0
 
     /// Maximum wait time (seconds) before starting a manual skip blend.
     var manualSkipMaxWaitSeconds: Double = 1.5

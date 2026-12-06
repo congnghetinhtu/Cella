@@ -9,6 +9,7 @@
 
 import SwiftUI
 import Combine
+import UniformTypeIdentifiers
 
 // MARK: - Album Pill Scroll Coordinator
 
@@ -663,6 +664,8 @@ struct AlbumSongsPopover: View {
                             }
                         }
                     }
+                    // Draggable song: drop onto the 21:9 stage to arm a transition.
+                    .onDrag { NSItemProvider(item: track.url as NSURL, typeIdentifier: UTType.fileURL.identifier) }
                 }
             }
             .padding(6)
@@ -745,6 +748,8 @@ struct AlbumSongsPopover: View {
                             }
                         }
                     }
+                    // Draggable song: drop onto the 21:9 stage to arm a transition.
+                    .onDrag { NSItemProvider(item: track.url as NSURL, typeIdentifier: UTType.fileURL.identifier) }
                 }
             }
             .padding(6)
@@ -1177,7 +1182,19 @@ struct NowPlayingBar: View {
     // MARK: - Mix Badge
 
     private var mixBadge: some View {
-        OrbMixBadge(theme: theme)
+        OrbMixBadge(theme: theme, label: transitionMethodLabel)
+    }
+
+    /// Friendly name for the active transition style, replacing "Mixing".
+    private var transitionMethodLabel: String {
+        guard let style = viewModel.activeTransitionStyle else { return "Mixing" }
+        switch style {
+        case .beatmatchBlend: return "Beatmatch Blend"
+        case .bassSwap: return "Bass Swap"
+        case .echoOut: return "Echo Out"
+        case .ambientBlend: return "Ambient Blend"
+        case .quickPhraseCut: return "Quick Cut"
+        }
     }
 
     // MARK: - Clarc Lyric Badge (Bright Metro Glass — sibling of Lyric Supported)
@@ -1597,6 +1614,7 @@ private struct TabButtonLabel: View {
 /// Replaces gradient mixBadge during autoMix.
 private struct OrbMixBadge: View {
     let theme: Theme
+    let label: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1657,9 +1675,11 @@ private struct OrbMixBadge: View {
                         .position(s2)
                 }
                 .frame(width: 30, height: 20)
-                Text("Mixing")
+                Text(label)
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .padding(.leading, 6)
             .padding(.trailing, 10)

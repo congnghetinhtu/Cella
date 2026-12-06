@@ -1105,9 +1105,17 @@ struct ClusterView: View {
                 packToRename = pack
             }
             Button("Rescan") { rescan() }
+            Button("Remove All Cache", role: .destructive) { clearCache(pack) }
             Divider()
             Button("Move to Trash…", role: .destructive) { packToDelete = pack }
         }
+    }
+
+    /// Clears all on-device analysis cache for a pack, then rescans so cache
+    /// counts and the grid reflect the empty cache.
+    private func clearCache(_ pack: CellaPack) {
+        AnalysisCache.clearCache(forPack: pack.url)
+        rescan()
     }
 
     private func playArtist(_ pack: CellaPack, artist: PackArtist) {
@@ -2683,6 +2691,11 @@ struct PackDetailView: View {
         var actions = [
             CellaMenuAction(title: "AutoMix to", systemImage: "arrow.triangle.merge") {
                 autoMixTo(track, in: album)
+            },
+            CellaMenuAction(title: "Play Next", systemImage: "text.insert") {
+                if let audioURL = audioURL(for: track, in: album) {
+                    viewModel?.prepareTransitionTo(url: audioURL)
+                }
             },
             CellaMenuAction(title: "Add LRC…", systemImage: "doc.badge.plus") {
                 if let audioURL = audioURL(for: track, in: album) {

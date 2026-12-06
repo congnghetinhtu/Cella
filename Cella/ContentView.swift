@@ -384,6 +384,61 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Beatmatch Only (hold B 3s to toggle; tap B again to turn off)
+
+    @State private var bMonitor: Any?
+    @State private var beatmatchHoldTimer: Timer?
+    @State private var bKeyDown = false
+
+    private func installBeatmatchKeyMonitor() {
+        removeBeatmatchKeyMonitor()
+        bMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+            // Don't steal B while typing, the palette is open, or a guide is up.
+            if isEditingText || showCommandPalette || showClusterGuide || showClarcGuide { return event }
+            guard event.charactersIgnoringModifiers?.lowercased() == "b" else { return event }
+
+            if event.type == .keyDown {
+                if event.isARepeat { return nil }
+                if viewModel.beatmatchOnly {
+                    // Tap B again to turn Beatmatch Only off.
+                    viewModel.beatmatchOnly = false
+                    cancelBeatmatchHold()
+                    return nil
+                }
+                if !bKeyDown {
+                    bKeyDown = true
+                    cancelBeatmatchHold()
+                    // Hold B for 3 seconds to activate Beatmatch Only.
+                    beatmatchHoldTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { _ in
+                        DispatchQueue.main.async {
+                            viewModel.beatmatchOnly = true
+                            if viewModel.playerState == .playing { viewModel.scheduleCrossfadeWarmupRearm() }
+                        }
+                    }
+                }
+                return nil
+            } else { // keyUp
+                bKeyDown = false
+                cancelBeatmatchHold()
+                return nil
+            }
+        }
+    }
+
+    private func cancelBeatmatchHold() {
+        beatmatchHoldTimer?.invalidate()
+        beatmatchHoldTimer = nil
+    }
+
+    private func removeBeatmatchKeyMonitor() {
+        cancelBeatmatchHold()
+        bKeyDown = false
+        if let monitor = bMonitor {
+            NSEvent.removeMonitor(monitor)
+            bMonitor = nil
+        }
+    }
+
     // MARK: - Mouse tracking for command palette
 
     private func startMouseTracking() {
@@ -479,7 +534,7 @@ struct ContentView: View {
                         CellaView(viewModel: viewModel)
                             .transition(bloomTransition)
                     case .enhancedLRC:
-                        EnhancedLRCView(viewModel: lrcViewModel, pendingAudioURL: $pendingLRCAudioURL, hasAudio: $lrcHasAudio)
+                        EnhancedLRCView(viewModel: lrcViewModel, pendingAudioURL: $pendingLRCAudioURL, hasAudio: $lrcHasAudio, cellaPlayer: viewModel)
                             .transition(bloomTransition)
                     case .config:
                         ConfigView(viewModel: viewModel)
@@ -767,6 +822,7 @@ struct ContentView: View {
         .onAppear {
             isFocused = true
             installPaletteKeyMonitor()
+            installBeatmatchKeyMonitor()
             #if DEBUG
             if let path = ProcessInfo.processInfo.environment["CELLA_TEST_PLAYLIST"] {
                 viewModel.importViaOpenMix(url: URL(fileURLWithPath: path))
@@ -790,6 +846,7 @@ struct ContentView: View {
         }
         .onDisappear {
             removePaletteKeyMonitor()
+            removeBeatmatchKeyMonitor()
         }
         .onOpenURL { url in
             // Finder double-click on packages: .cluster opens library, .cella imports pack.

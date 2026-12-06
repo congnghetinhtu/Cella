@@ -79,6 +79,9 @@ class MixAudioEngine {
 
     var onTrackEnd: TrackEndHandler?
     var onCrossfadeCompleted: (() -> Void)?
+    /// Fired the moment a blend actually starts, carrying the chosen transition
+    /// style so the UI (playing pill) can name the method instead of "Mixing".
+    var onCrossfadeStarted: ((TransitionStyle) -> Void)?
 
     private(set) var isPlaying = false
     private(set) var isCrossfading = false
@@ -182,12 +185,8 @@ class MixAudioEngine {
         self.currentTimePitch = timePitchA
         self.otherTimePitch = timePitchB
 
-        timePitchA.pitch = 0   // preserve original pitch
-        timePitchA.rate = 1.0
-        timePitchA.bypass = true
-        timePitchB.pitch = 0
-        timePitchB.rate = 1.0
-        timePitchB.bypass = true
+        engageKeylock(timePitchA)
+        engageKeylock(timePitchB)
 
         eqA.globalGain = 0
         eqB.globalGain = 0
@@ -317,11 +316,9 @@ class MixAudioEngine {
 
         playerA.stop(); playerA.reset(); playerB.stop(); playerB.reset()
         currentPlayer.volume = 1.0
-        currentTimePitch.rate = rate
-        currentTimePitch.bypass = true
+        engageKeylock(currentTimePitch, rate: rate)
         otherPlayer.volume = 0
-        otherTimePitch.rate = 1.0
-        otherTimePitch.bypass = true
+        engageKeylock(otherTimePitch)
 
         seekOffset = 0
         scheduledBaseOffset = 0
@@ -342,7 +339,7 @@ class MixAudioEngine {
             isPlaying = false
         }
 
-        let maxFade = max(config.crossfadeDuration * 1.5, 12.0)
+        let maxFade = config.generousCrossfadeEstimate
         beatAlignedCrossfadeTime = computeBeatAlignedCrossfadeTime(
             duration: duration,
             rate: Double(rate),
@@ -433,12 +430,8 @@ class MixAudioEngine {
 
         // Re-apply defaults after engine start — engine may reinitialize
         // node internal state on start, losing pre-attach values.
-        timePitchA.pitch = 0
-        timePitchA.rate = 1.0
-        timePitchA.bypass = true
-        timePitchB.pitch = 0
-        timePitchB.rate = 1.0
-        timePitchB.bypass = true
+        engageKeylock(timePitchA)
+        engageKeylock(timePitchB)
 
         for band in profileEq.bands { band.bypass = true }
         profileEq.globalGain = 0
@@ -495,11 +488,9 @@ class MixAudioEngine {
         resetReverb(reverbB)
 
         currentPlayer.volume = 1.0
-        currentTimePitch.rate = rate
-        currentTimePitch.bypass = true
+        engageKeylock(currentTimePitch, rate: rate)
         otherPlayer.volume = 0
-        otherTimePitch.rate = 1.0
-        otherTimePitch.bypass = true
+        engageKeylock(otherTimePitch)
 
         remainingAtStart = duration / Double(rate)
         seekOffset = 0
@@ -510,7 +501,7 @@ class MixAudioEngine {
 
         // Compute beat-aligned crossfade trigger time.
         // Use generous lead time to cover max possible Crossfader.computeCrossfadeParams duration (1.3× config + bar quantization).
-        let maxFadeDuration = max(config.crossfadeDuration * 1.5, 12.0)
+        let maxFadeDuration = config.generousCrossfadeEstimate
         beatAlignedCrossfadeTime = computeBeatAlignedCrossfadeTime(
             duration: duration,
             rate: Double(rate),
@@ -647,6 +638,11 @@ class MixAudioEngine {
         needsReseekOnResume = cachedOutputLatency > 0.15
         isPlaying = false
         cancelTrackEndTimer()
+        // Abandon any in-flight crossfade blend: a paused clock must never drive
+        // completeCrossfade (which force-resumes playback on progress >= 1).
+        crossfadeTimer?.invalidate()
+        crossfadeTimer = nil
+        isCrossfading = false
         // Cancel any active tempo recovery ramp — resume will restart if needed
         tempoRampTimer?.invalidate()
         tempoRampTimer = nil
@@ -691,12 +687,8 @@ class MixAudioEngine {
         deckVolumeRampTimer = nil
         currentOutgoingLastLyric = nil
 
-        timePitchA.pitch = 0
-        timePitchA.rate = 1.0
-        timePitchA.bypass = true
-        timePitchB.pitch = 0
-        timePitchB.rate = 1.0
-        timePitchB.bypass = true
+        engageKeylock(timePitchA)
+        engageKeylock(timePitchB)
     }
 
     // MARK: - Playback Head
@@ -716,6 +708,11 @@ class MixAudioEngine {
         guard let url = currentURL else { return }
 
         cancelTrackEndTimer()
+        // Abandon any in-flight crossfade blend — a seek must not let the blend
+        // timer drive completeCrossfade (which force-resumes playback on progress >= 1).
+        crossfadeTimer?.invalidate()
+        crossfadeTimer = nil
+        isCrossfading = false
         // Cancel any active tempo recovery ramp
         tempoRampTimer?.invalidate()
         tempoRampTimer = nil
@@ -733,10 +730,8 @@ class MixAudioEngine {
             resetEQ(eqB)
 
             currentRate = 1.0
-            currentTimePitch.bypass = true
-            currentTimePitch.rate = 1.0
-            otherTimePitch.bypass = true
-            otherTimePitch.rate = 1.0
+            engageKeylock(currentTimePitch)
+            engageKeylock(otherTimePitch)
 
             let sampleRate = file.processingFormat.sampleRate
             let framePosition = AVAudioFramePosition(time * sampleRate)
@@ -1049,19 +1044,19 @@ class MixAudioEngine {
             otherTimePitch = timePitchA
         }
 
-        // Ensure the outgoing (current) track plays cleanly at its original tempo.
-        currentTimePitch.bypass = true
-        currentTimePitch.rate = 1.0
-        // Beat-fit: incoming runs at the tempo-matched rate through the blend
-        // (bypassed only when the rate is exactly natural).
+        let windDownBody = Float(params.outgoingWindDownBodyRate)
+        let windDownTail = Float(params.outgoingWindDownTailRate)
+        let windDownActive = !params.beatPhaseLock && windDownTail < 0.985 && windDownBody <= 1.0
+        let windDownDepth: Float = windDownActive
+            ? min(1.0, max(0.0, (1.0 - windDownTail) / 0.15))
+            : 0.0
+        let startingOutRate: Float = max(0.25, min(1.5, currentTimePitch.rate))
+
+        // Both decks stay keylocked (never toggle bypass mid-song). Wind-down uses a
+        // finer overlap for cleaner stretch; synced blends ride the master-tempo glide.
+        engageKeylock(currentTimePitch, rate: startingOutRate, overlap: windDownActive ? 16.0 : 8.0)
         let tempoRate = Float(params.tempoRate)
-        if abs(tempoRate - 1.0) < 0.001 {
-            otherTimePitch.bypass = true
-            otherTimePitch.rate = 1.0
-        } else {
-            otherTimePitch.bypass = false
-            otherTimePitch.rate = tempoRate
-        }
+        engageKeylock(otherTimePitch, rate: tempoRate)
 
         do {
             pendingIncomingURL = incomingURL
@@ -1081,11 +1076,14 @@ class MixAudioEngine {
             )
             self.moodEqLowPassEndHz = max(2800.0, moodParams.eqLowPassEndHz)
 
-            // ── 1. BPM SYNC — during the crossfade window ───────────────
+            // ── 1. BPM SYNC / PITCH-LOCKED WIND-DOWN ────────────────────
             let outBPM = outgoingAnalysis?.bpm ?? 0
             let inBPM = incomingAnalysis?.bpm ?? 0
             incomingTargetRate = tempoRate
-            print("[Engine] Style=\(params.style.rawValue) (\(params.styleReason)) | out \(String(format: "%.1f", outBPM)) BPM → in \(String(format: "%.1f", inBPM)) BPM @ rate \(String(format: "%.4f", tempoRate))")
+            let windDownLog = windDownActive
+                ? String(format: " | windDown(pitch=0)=%.2f→%.2f", windDownBody, windDownTail)
+                : ""
+            print("[Engine] Style=\(params.style.rawValue) (\(params.styleReason)) | out \(String(format: "%.1f", outBPM)) BPM → in \(String(format: "%.1f", inBPM)) BPM @ rate \(String(format: "%.4f", tempoRate))\(windDownLog)")
 
             // ── 2. INCOMING TRACK METADATA & DECK PREP ───────────────────
             incomingCueOffset = targetCueOffset
@@ -1137,6 +1135,18 @@ class MixAudioEngine {
                 fullIncomingDuration = made.fullDuration
             }
 
+            // Fallback bookkeeping: when no decoded buffer is available the raw file
+            // is scheduled from 0 (no intro trim, no silence pad — see the scheduling
+            // branch below). Keep the engine's coordinates consistent with what is
+            // actually playing so `completeCrossfade` never subtracts a pad that was
+            // never applied or adds a cue offset that was never trimmed.
+            let usedFallback = prePad == nil
+            let effectiveCueOffset = usedFallback ? 0.0 : targetCueOffset
+            if usedFallback {
+                incomingCueOffset = 0
+                actualIncomingDuration = fullIncomingDuration
+            }
+
             // ── 4. TRUE BAR-TO-BAR PHASE ALIGNMENT + DSP LATENCY COMP ────
             // Measured on the audio-graph render clock (NOT audible time) because both
             // decks travel through the exact same downstream AirPlay / speaker pipeline.
@@ -1147,35 +1157,70 @@ class MixAudioEngine {
             let inPitchLat = otherTimePitch.bypass ? 0.0 : max(0.0, otherTimePitch.latency)
             let relativeInLatency = max(0.0, inPitchLat - outPitchLat)
 
-            let desiredDuration = max(3.5, params.duration)
+            // Mood preservation extends/shrinks blends for seamless mood matching, but
+            // Beatmatch Only is a user-forced groove-lock mode: keep the Crossfader's
+            // beat-aligned duration authoritative so phase alignment stays exact.
+            let desiredDuration = max(
+                3.5,
+                params.duration * (crossfader.beatmatchOnly ? 1.0 : moodParams.durationMultiplier)
+            )
             let phaseResult = computeIncomingPhaseDelay(
                 outgoingNow: outgoingNow,
                 outEffectiveEnd: outEffEnd,
                 desiredCrossfadeDuration: desiredDuration,
-                cueOffset: targetCueOffset,
+                cueOffset: effectiveCueOffset,
                 tempoRate: Double(tempoRate),
                 relativeInLatency: relativeInLatency,
                 outgoingAnalysis: outgoingAnalysis,
                 incomingAnalysis: incomingAnalysis,
                 beatPhaseLock: params.beatPhaseLock
             )
-            let beatPhaseDelay = phaseResult.padDelay > 0.01 ? phaseResult.padDelay : 0.0
+            // No buffer to pad in the fallback path, so there is no phase delay to apply.
+            let beatPhaseDelay = usedFallback ? 0.0 : (phaseResult.padDelay > 0.01 ? phaseResult.padDelay : 0.0)
+
+            // ── Master-tempo glide (Apple AutoMix style) ──────────────────
+            // Both decks share one tempo that morphs from the outgoing BPM to the
+            // incoming BPM: outgoing = R^(−m), incoming = R^(1−m). Their ratio stays R,
+            // so beats remain locked while the incoming lands exactly on 1.0 — no
+            // post-mix tempo drift.
+            let glideRatio = Double(tempoRate)
+            let tempoGlide = params.beatPhaseLock && abs(glideRatio - 1.0) >= 0.001
+            let glideEndP = 0.85
+            let nominalGlideStartP = 0.18
+            let avgOutRate: Double = {
+                guard tempoGlide else { return 1.0 }
+                let steps = 60
+                var sum = 0.0
+                for i in 0..<steps {
+                    let p = (Double(i) + 0.5) / Double(steps)
+                    let t = min(1.0, max(0.0, (p - nominalGlideStartP) / (glideEndP - nominalGlideStartP)))
+                    let m = t * 0.65 + t * t * (3.0 - 2.0 * t) * 0.35
+                    sum += pow(glideRatio, -m)
+                }
+                return sum / Double(steps)
+            }()
 
             // Fit crossfadeDuration cleanly inside the outgoing track's remaining audible
             // audio AFTER `beatPhaseDelay` so Track 1 never hits dead silence mid-blend.
+            // Remaining track-seconds are converted to real seconds at the glided rate.
             var crossfadeDuration = desiredDuration
-            let outRemainingAfterPad = max(0.0, outEffEnd - (outgoingNow + beatPhaseDelay))
+            let outRemainingAfterPad = max(0.0, outEffEnd - (outgoingNow + beatPhaseDelay)) / max(0.5, avgOutRate)
             if outRemainingAfterPad > 2.2 && outRemainingAfterPad < crossfadeDuration {
                 crossfadeDuration = max(3.0, outRemainingAfterPad - 0.25)
             } else if outRemainingAfterPad <= 2.2 {
-                let rawRemainingAfterPad = max(0.0, currentDuration - (outgoingNow + beatPhaseDelay))
+                let rawRemainingAfterPad = max(0.0, currentDuration - (outgoingNow + beatPhaseDelay)) / max(0.5, avgOutRate)
                 if rawRemainingAfterPad > 1.5 && rawRemainingAfterPad < crossfadeDuration {
                     crossfadeDuration = max(2.5, rawRemainingAfterPad - 0.2)
                 }
             }
             currentCrossfadeDuration = crossfadeDuration
 
-            print("[Engine] Phase lock: pad=\(String(format: "%.3f", beatPhaseDelay))s grid=\(phaseResult.alignedGrid) inRefBar=\(String(format: "%.2f", phaseResult.inRefBar))s cue=\(String(format: "%.2f", targetCueOffset))s tpLat=\(String(format: "%.3f", relativeInLatency))s outNow=\(String(format: "%.2f", outgoingNow))/\(String(format: "%.1f", outEffEnd))s dur=\(String(format: "%.2f", crossfadeDuration))s")
+            // Hold the shared tempo until Track 2's reference downbeat has landed on
+            // Track 1's grid, then morph across the body of the blend.
+            let refLandReal = max(0.0, (phaseResult.inRefBar - effectiveCueOffset) / max(0.25, glideRatio))
+            let glideStartP = min(0.40, max(0.15, refLandReal / max(0.1, crossfadeDuration) + 0.03))
+
+            print("[Engine] Phase lock: pad=\(String(format: "%.3f", beatPhaseDelay))s grid=\(phaseResult.alignedGrid) inRefBar=\(String(format: "%.2f", phaseResult.inRefBar))s cue=\(String(format: "%.2f", effectiveCueOffset))s tpLat=\(String(format: "%.3f", relativeInLatency))s outNow=\(String(format: "%.2f", outgoingNow))/\(String(format: "%.1f", outEffEnd))s dur=\(String(format: "%.2f", crossfadeDuration))s glide=\(tempoGlide ? String(format: "%.2f→%.2f@%.4f", glideStartP, glideEndP, glideRatio) : "off")\(usedFallback ? " [fallback: raw file, no trim/pad]" : "")")
             blendTempoRate = tempoRate
             blendPadDelay = beatPhaseDelay
 
@@ -1227,6 +1272,7 @@ class MixAudioEngine {
             // Driven by real monotonic elapsed time (`systemUptime`) instead of timer step
             // counting so even minor RunLoop jitter never stretches or stutters the blend.
             isCrossfading = true
+            onCrossfadeStarted?(params.style)
             let rampInterval = 0.02
             let blendOriginUptime = ProcessInfo.processInfo.systemUptime + beatPhaseDelay
             let startingOutVolume = max(0.05, self.currentPlayer.volume)
@@ -1238,7 +1284,6 @@ class MixAudioEngine {
             let inAnalysisForLoop = incomingAnalysis
             let outStartPos = self.outgoingCrossfadeStartPos + beatPhaseDelay
             let inStartPos = self.incomingCueOffset
-            let inRateForLoop = Double(tempoRate)
 
             @inline(__always)
             func windowProgress(_ p: Double, start: Double, end: Double) -> Double {
@@ -1255,6 +1300,43 @@ class MixAudioEngine {
                 return x * 0.65 + cubic * 0.35
             }
 
+            let outRateVars = windDownActive
+            let outTimePitch = self.currentTimePitch
+            let inTimePitch = self.otherTimePitch
+            let outPlayerForLoop = self.currentPlayer
+            let inPlayerForLoop = self.otherPlayer
+            var outRenderedElapsed: Double = 0
+            var inRenderedElapsed: Double = 0
+            var lastLoopUptime = ProcessInfo.processInfo.systemUptime
+            var currentWindDownRate: Float = startingOutRate
+            var appliedOutRate: Double = Double(startingOutRate)
+            var appliedInRate: Double = glideRatio
+
+            // ── Beat-grid phase-lock loop ─────────────────────────────────
+            // BPM estimates are never perfect, so over a 10–15s blend kicks would
+            // slowly flam apart. Measure both decks' positions on their detected beat
+            // grids every tick and nudge the incoming rate (≤ ±1.5%, pitch-locked) to
+            // pull its beats back onto the outgoing beats.
+            let outGrid = outgoingAnalysis?.beatTimestamps ?? []
+            let inGrid = incomingAnalysis?.beatTimestamps ?? []
+            let harmonic: Double = {
+                guard outBPM > 0, inBPM > 0 else { return 1.0 }
+                let f = glideRatio * inBPM / outBPM
+                return [0.5, 1.0, 2.0].min(by: { abs(log($0 / f)) < abs(log($1 / f)) }) ?? 1.0
+            }()
+            let phaseLockLoop = params.beatPhaseLock
+                && outBPM > 0 && inBPM > 0
+                && outGrid.count >= 8 && inGrid.count >= 8
+                && abs(log(glideRatio * inBPM / outBPM / harmonic)) < 0.06
+            let outBeatPeriod = outBPM > 0 ? 60.0 / outBPM : 0.5
+            let inBeatPeriod = inBPM > 0 ? 60.0 / inBPM : 0.5
+            let padTrackSeconds = (prePad != nil && beatPhaseDelay > 0.01) ? beatPhaseDelay * glideRatio : 0.0
+            let inRefBarForLoop = phaseResult.inRefBar
+            var smoothedPhaseError: Double = 0
+            var hasPhaseSample = false
+            var phaseCorrection: Double = 1.0
+            var maxAbsPhaseError: Double = 0
+
             crossfadeTimer?.invalidate()
             crossfadeTimer = Timer.scheduledTimer(withTimeInterval: rampInterval, repeats: true) { [weak self] timer in
                 guard let self = self, self.isCrossfading else {
@@ -1263,6 +1345,8 @@ class MixAudioEngine {
                 }
 
                 let nowUptime = ProcessInfo.processInfo.systemUptime
+                let dt = max(0.0, min(0.2, nowUptime - lastLoopUptime))
+                lastLoopUptime = nowUptime
                 let elapsedBlend = nowUptime - blendOriginUptime
 
                 // During the beat-phase pad (elapsedBlend < 0) the incoming buffer
@@ -1275,6 +1359,97 @@ class MixAudioEngine {
 
                 let progress = min(1.0, max(0.0, elapsedBlend / max(0.1, crossfadeDuration)))
                 let g = softGlide(progress)
+                outRenderedElapsed += dt * appliedOutRate
+                inRenderedElapsed += dt * appliedInRate
+                let outVocal = Self.sampleVocalActivity(outAnalysisForLoop, at: outStartPos + outRenderedElapsed)
+
+                // ── Vocal-Protected Pitch-Locked Wind-Down ────────────────
+                // AVAudioUnitTimePitch (pitch = 0, overlap = 16) preserves original
+                // pitch 100%, while LPF + reverb wash absorb high-frequency stretch shimmer.
+                if outRateVars {
+                    let curveTarget: Float
+                    if progress < 0.16 {
+                        curveTarget = 1.0
+                    } else if progress <= 0.68 {
+                        let s1 = Float(softGlide(windowProgress(progress, start: 0.16, end: 0.68)))
+                        curveTarget = 1.0 - s1 * (1.0 - windDownBody)
+                    } else {
+                        let s2 = Float(softGlide(windowProgress(progress, start: 0.68, end: 0.96)))
+                        curveTarget = windDownBody - s2 * (windDownBody - windDownTail)
+                    }
+
+                    // Protect active outgoing vocals from rhythmic sluggishness before LPF warms.
+                    var guardedTarget = curveTarget
+                    if outVocal > 0.35 && progress < 0.72 {
+                        let vocalFloor: Float = max(windDownTail, 0.96)
+                        let vocalStrength = min(1.0, (outVocal - 0.35) / 0.35)
+                        let heldTarget = max(curveTarget, vocalFloor)
+                        guardedTarget = curveTarget * (1.0 - vocalStrength) + heldTarget * vocalStrength
+                    }
+
+                    // Monotonic downward rule: ease smoothly down, never bounce tempo back up.
+                    let clampedTarget = min(currentWindDownRate, max(windDownTail, guardedTarget))
+                    let slewAlpha = Float(1.0 - exp(-dt / 0.18))
+                    currentWindDownRate += (clampedTarget - currentWindDownRate) * slewAlpha
+                    outTimePitch.rate = max(0.25, min(1.0, currentWindDownRate))
+                    appliedOutRate = Double(outTimePitch.rate)
+                }
+
+                // ── Shared master tempo + beat phase-lock ──────────────────
+                let glideM = tempoGlide ? softGlide(windowProgress(progress, start: glideStartP, end: glideEndP)) : 0.0
+                let baseInRate = tempoGlide ? pow(glideRatio, 1.0 - glideM) : glideRatio
+                if tempoGlide {
+                    let outRate = pow(glideRatio, -glideM)
+                    outTimePitch.rate = Float(outRate)
+                    appliedOutRate = outRate
+                }
+
+                var correctionTarget = 1.0
+                // Phase-lock covers the FULL blend body (not just the first 90%): with
+                // flexible/longer Beatmatch blends the tail is where residual drift shows
+                // up un-corrected.
+                if phaseLockLoop && progress < 1.0 {
+                    let nowSec = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+                    if let outRendered = self.renderedSeconds(of: outPlayerForLoop, rate: appliedOutRate, nowSec: nowSec),
+                       let inRendered = self.renderedSeconds(of: inPlayerForLoop, rate: appliedInRate, nowSec: nowSec) {
+                        let outTrackPos = self.scheduledBaseOffset + outRendered
+                        let inTrackPos = inStartPos + (inRendered - padTrackSeconds)
+                        if inTrackPos >= inRefBarForLoop - 0.02,
+                           let outPhase = Self.beatPhase(outGrid, at: outTrackPos, period: outBeatPeriod),
+                           let inPhase = Self.beatPhase(inGrid, at: inTrackPos, period: inBeatPeriod) {
+                            // Positive = incoming beats arrive early (ahead of outgoing).
+                            let outBeatReal = outBeatPeriod / max(0.25, appliedOutRate)
+                            let errorSec: Double
+                            if harmonic >= 1.0 {
+                                let e = inPhase - harmonic * outPhase
+                                errorSec = (e - (e + 0.5).rounded(.down)) * outBeatReal / harmonic
+                            } else {
+                                let e = outPhase - inPhase / harmonic
+                                errorSec = -(e - (e + 0.5).rounded(.down)) * outBeatReal
+                            }
+                            if hasPhaseSample {
+                                // Limit per-tick innovation so a single grid glitch can't yank tempo.
+                                let innovation = max(-0.03, min(0.03, errorSec - smoothedPhaseError))
+                                smoothedPhaseError += innovation * 0.12
+                            } else {
+                                smoothedPhaseError = errorSec
+                                hasPhaseSample = true
+                            }
+                            maxAbsPhaseError = max(maxAbsPhaseError, abs(smoothedPhaseError))
+                            // Soft 4ms deadband, ~2.5s pull-in time constant, ±1.5% ceiling.
+                            let magnitude = max(0.0, abs(smoothedPhaseError) - 0.004)
+                            let signedError = smoothedPhaseError < 0 ? -magnitude : magnitude
+                            correctionTarget = 1.0 - max(-0.015, min(0.015, signedError / 2.5))
+                        }
+                    }
+                }
+                let correctionSlew = 1.0 - exp(-dt / 0.25)
+                phaseCorrection += (correctionTarget - phaseCorrection) * correctionSlew
+                let inRate = max(0.25, min(1.5, baseInRate * phaseCorrection))
+                if abs(inRate - appliedInRate) > 0.00002 {
+                    inTimePitch.rate = Float(inRate)
+                    appliedInRate = inRate
+                }
 
                 // ── Overlapping Asymmetric DJ Fader Envelope ──────────────
                 // Incoming intro blooms early & smoothly while Track 1 stays full and
@@ -1373,36 +1548,51 @@ class MixAudioEngine {
                     }
 
                 case .echoOut:
-                    // Subtle airy reverb halo blooms across 0.20 → 0.78 then settles
-                    // gently across 0.90 → 1.00 so `resetReverb` at completion is silent.
-                    if progress > 0.20 {
-                        let revIn = softGlide(windowProgress(progress, start: 0.20, end: 0.78))
+                    // Subtle airy reverb halo blooms cleanly and settles before resetReverb.
+                    // Deepens warmly when varispeed wind-down is active to soften pitch drop.
+                    let revStart = outRateVars ? 0.16 : 0.20
+                    if progress > revStart {
+                        let revIn = softGlide(windowProgress(progress, start: revStart, end: 0.78))
                         let revTailFade = 1.0 - softGlide(windowProgress(progress, start: 0.90, end: 1.00))
+                        let peakWet = self.config.echoOutMaxWetMix + windDownDepth * (self.config.windDownMaxWetMix - self.config.echoOutMaxWetMix)
                         outRev.bypass = false
-                        outRev.wetDryMix = self.config.echoOutMaxWetMix * Float(revIn * revTailFade)
+                        outRev.wetDryMix = peakWet * Float(revIn * revTailFade)
                     }
 
-                    if progress > 0.38 {
-                        let hpS = Float(softGlide(windowProgress(progress, start: 0.38, end: 1.00)))
-                        let hpCut = 20.0 * pow(110.0 / 20.0, hpS)
+                    let hpStart = outRateVars ? 0.34 : 0.38
+                    if progress > hpStart {
+                        let hpTop: Float = 110.0 + windDownDepth * 25.0
+                        let hpS = Float(softGlide(windowProgress(progress, start: hpStart, end: 1.00)))
+                        let hpCut = 20.0 * pow(hpTop / 20.0, hpS)
                         outEQ.bands[0].filterType = .highPass
                         outEQ.bands[0].frequency = hpCut
                         outEQ.bands[0].bypass = hpCut < 25.0
                     }
 
-                    if self.config.eqFadeEnabled && progress > 0.32 {
-                        let lpS = Float(softGlide(windowProgress(progress, start: 0.32, end: 1.00)))
-                        let lpCut = 18000.0 * pow(3000.0 / 18000.0, lpS)
+                    let lpStart = outRateVars ? 0.24 : 0.32
+                    let lpFinish = outRateVars ? 0.96 : 1.00
+                    if self.config.eqFadeEnabled && progress > lpStart {
+                        let lpEndHz = 3000.0 - windDownDepth * (3000.0 - self.config.windDownLowPassEndHz)
+                        let lpS = Float(softGlide(windowProgress(progress, start: lpStart, end: lpFinish)))
+                        let lpCut = 18000.0 * pow(lpEndHz / 18000.0, lpS)
                         outEQ.bands[2].filterType = .lowPass
                         outEQ.bands[2].frequency = lpCut
                         outEQ.bands[2].bypass = false
                     }
 
                 case .ambientBlend:
-                    // Ultra-transparent warm veil only in the final 60% of the fade.
-                    if self.config.eqFadeEnabled && progress > 0.40 {
-                        let lpS = Float(softGlide(windowProgress(progress, start: 0.40, end: 1.00)))
-                        let lpCut = 18000.0 * pow(4500.0 / 18000.0, lpS)
+                    // Ultra-transparent warm veil (with subtle halo + warmer LPF if winding down).
+                    if outRateVars && progress > 0.22 {
+                        let revIn = softGlide(windowProgress(progress, start: 0.22, end: 0.78))
+                        let revTailFade = 1.0 - softGlide(windowProgress(progress, start: 0.90, end: 1.00))
+                        outRev.bypass = false
+                        outRev.wetDryMix = 18.0 * windDownDepth * Float(revIn * revTailFade)
+                    }
+                    let ambientLpStart = outRateVars ? 0.30 : 0.40
+                    if self.config.eqFadeEnabled && progress > ambientLpStart {
+                        let ambientEndHz: Float = 4500.0 - windDownDepth * 1900.0
+                        let lpS = Float(softGlide(windowProgress(progress, start: ambientLpStart, end: 1.00)))
+                        let lpCut = 18000.0 * pow(ambientEndHz / 18000.0, lpS)
                         outEQ.bands[2].filterType = .lowPass
                         outEQ.bands[2].frequency = lpCut
                         outEQ.bands[2].bypass = false
@@ -1438,10 +1628,10 @@ class MixAudioEngine {
 
                 // ── Dynamic Vocal Mid-Ducking (Band 1 @ 1800 Hz) ───────────
                 // Gentle -3.5 dB pocket for active vocals without hollowing out the mix.
-                if transitionStyle == .beatmatchBlend || transitionStyle == .bassSwap,
-                   vocalStrategy != .standard {
-                    let outVocal = Self.sampleVocalActivity(outAnalysisForLoop, at: outStartPos + elapsedBlend)
-                    let inVocal = Self.sampleVocalActivity(inAnalysisForLoop, at: inStartPos + elapsedBlend * inRateForLoop)
+                // Style-independent: any non-standard vocal strategy needs ducking
+                // during the crossfade seam, regardless of transition style.
+                if vocalStrategy != .standard {
+                    let inVocal = Self.sampleVocalActivity(inAnalysisForLoop, at: inStartPos + inRenderedElapsed)
                     let maxDuck = self.config.vocalDuckMaxDB
 
                     var targetOutDuck: Float = 0
@@ -1480,6 +1670,9 @@ class MixAudioEngine {
                 if progress >= 1.0 {
                     timer.invalidate()
                     self.crossfadeTimer = nil
+                    if phaseLockLoop {
+                        print("[Engine] Phase-lock: residual=\(String(format: "%.1f", smoothedPhaseError * 1000))ms peak=\(String(format: "%.1f", maxAbsPhaseError * 1000))ms samples=\(hasPhaseSample) harmonic=\(harmonic) glide=\(tempoGlide)")
+                    }
                     self.completeCrossfade(incomingDuration: self.actualIncomingDuration)
                     return
                 }
@@ -1488,6 +1681,8 @@ class MixAudioEngine {
             return true
         } catch {
             pendingIncomingURL = nil
+            engageKeylock(currentTimePitch)
+            engageKeylock(otherTimePitch)
             tempoRampTimer?.invalidate()
             tempoRampTimer = nil
             print("[Engine] Crossfade failed: \(error)")
@@ -1672,7 +1867,7 @@ class MixAudioEngine {
         guard !soloPlayThrough, isPlaying, currentDuration > 0 else { return }
         cancelTrackEndTimer()
         cancelPreCrossfadeEQ()
-        let effectiveFade = max(crossfadeDuration ?? config.crossfadeDuration, 9.5)
+        let effectiveFade = min(config.maxCrossfadeDuration, max(config.minCrossfadeDuration, crossfadeDuration ?? config.crossfadeDuration))
         beatAlignedCrossfadeTime = computeBeatAlignedCrossfadeTime(
             duration: currentDuration,
             rate: Double(currentRate),
@@ -1906,7 +2101,9 @@ class MixAudioEngine {
         )
         let tailDecay = max(0.0, effectiveEnd - musicalEnd)
 
-        let blendLen = min(15.0, max(9.5, crossfadeDuration))
+        // Flexible blend length window (Beatmatch blends may use 6–24s): blends stretch
+        // for long intros/outro tails or tighten for clean handoffs — never below 6s or above 24s.
+        let blendLen = min(config.maxCrossfadeDuration, max(config.minCrossfadeDuration, crossfadeDuration))
         let outIntroEnd = (outgoingAnalysis?.introRegion?.end ?? 0) / max(0.25, rate)
         let outroStart = (outgoingAnalysis?.outroRegion?.start ?? 0) / max(0.25, rate)
 
@@ -1915,7 +2112,7 @@ class MixAudioEngine {
         let maxLead = min(effectiveEnd * 0.26, max(blendLen + tailDecay + 6.0, 24.0))
         // Minimum active runway before trailing silence: ALWAYS cover the full blend
         // so Track 1 never hits dead silence mid-transition!
-        let minLead = min(maxLead, max(blendLen + 0.5, 9.5))
+        let minLead = min(maxLead, max(blendLen + 0.5, config.minCrossfadeDuration))
 
         var lower = max(effectiveEnd - maxLead, outIntroEnd)
         let upper = max(lower, effectiveEnd - minLead)
@@ -2702,6 +2899,47 @@ class MixAudioEngine {
         return buffer
     }
 
+    /// Keylock stays engaged on both decks permanently: toggling `bypass` on a live
+    /// deck shifts its latency (audible stutter), and identical latency on both
+    /// decks is what keeps their beats sample-aligned through a blend.
+    private func engageKeylock(_ node: AVAudioUnitTimePitch, rate: Float = 1.0, overlap: Float = 8.0) {
+        node.pitch = 0
+        node.overlap = overlap
+        node.rate = max(0.25, min(1.5, rate))
+        node.bypass = false
+    }
+
+    /// Source-track seconds a player has rendered from its scheduled content,
+    /// extrapolated to `nowSec` on the host clock.
+    private func renderedSeconds(of player: AVAudioPlayerNode, rate: Double, nowSec: Double) -> Double? {
+        guard let nodeTime = player.lastRenderTime,
+              nodeTime.isSampleTimeValid,
+              let playerTime = player.playerTime(forNodeTime: nodeTime),
+              playerTime.sampleRate > 0,
+              playerTime.sampleTime >= 0 else { return nil }
+        var seconds = Double(playerTime.sampleTime) / playerTime.sampleRate
+        if nodeTime.isHostTimeValid {
+            let delta = nowSec - AVAudioTime.seconds(forHostTime: nodeTime.hostTime)
+            if abs(delta) < 0.5 { seconds += delta * rate }
+        }
+        return seconds
+    }
+
+    /// Fractional beat index of `time` on a detected beat grid. nil outside the grid
+    /// or across an irregular gap (missed/doubled detections would skew the index).
+    private static func beatPhase(_ beats: [Double], at time: Double, period: Double) -> Double? {
+        guard beats.count >= 2, period > 0, time >= beats[0], time < beats[beats.count - 1] else { return nil }
+        var lo = 0
+        var hi = beats.count - 1
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if beats[mid] <= time { lo = mid } else { hi = mid }
+        }
+        let span = beats[hi] - beats[lo]
+        guard span > period * 0.6, span < period * 1.6 else { return nil }
+        return Double(lo) + (time - beats[lo]) / span
+    }
+
     /// Smoothly ramps a timePitch node's rate using a smoothstep curve.
     private func startTempoRamp(node: AVAudioUnitTimePitch, from startRate: Float, to targetRate: Float, duration: TimeInterval, completion: (() -> Void)? = nil) {
         tempoRampTimer?.invalidate()
@@ -2740,7 +2978,7 @@ class MixAudioEngine {
         let outPlayerID = currentPlayer === playerA ? "A" : "B"
         let inPlayerID = otherPlayer === playerA ? "A" : "B"
         print("[Engine] Pre-swap: current=\(outPlayerID) vol=\(String(format: "%.3f", currentPlayer.volume)), other=\(inPlayerID) vol=\(String(format: "%.3f", otherPlayer.volume))")
-        print("[Engine] Pre-swap: currentTimePitch rate=\(String(format: "%.4f", currentTimePitch.rate)) bypass=\(currentTimePitch.bypass), otherTimePitch rate=\(String(format: "%.4f", otherTimePitch.rate)) bypass=\(otherTimePitch.bypass)")
+        print("[Engine] Pre-swap: currentTimePitch rate=\(String(format: "%.4f", currentTimePitch.rate)) pitch=\(String(format: "%.1f", currentTimePitch.pitch)) bypass=\(currentTimePitch.bypass), otherTimePitch rate=\(String(format: "%.4f", otherTimePitch.rate)) bypass=\(otherTimePitch.bypass)")
         print("[Engine] Pre-swap: eqA lpf=\(String(format: "%.0f", eqA.bands[2].frequency))Hz hpf=\(String(format: "%.0f", eqA.bands[0].frequency))Hz rev=\(String(format: "%.0f", reverbA.wetDryMix))%, eqB lpf=\(String(format: "%.0f", eqB.bands[2].frequency))Hz hpf=\(String(format: "%.0f", eqB.bands[0].frequency))Hz rev=\(String(format: "%.0f", reverbB.wetDryMix))%")
         print("[Engine] Pre-swap: currentRate=\(String(format: "%.4f", currentRate)), isCrossfading=\(isCrossfading), isPlaying=\(isPlaying)")
         print("[Engine] Pre-swap: actualIncomingDuration=\(String(format: "%.2f", actualIncomingDuration)), currentDuration=\(String(format: "%.2f", currentDuration)), seekOffset=\(String(format: "%.2f", seekOffset))")
@@ -2749,6 +2987,12 @@ class MixAudioEngine {
             currentURL = url
             pendingIncomingURL = nil
         }
+
+        let incomingRenderedSec = renderedSeconds(
+            of: otherPlayer,
+            rate: Double(otherTimePitch.rate),
+            nowSec: AVAudioTime.seconds(forHostTime: mach_absolute_time())
+        )
 
         currentPlayer.stop()
         currentPlayer.reset()
@@ -2776,42 +3020,41 @@ class MixAudioEngine {
         isCrossfading = false
         isPlaying = true
 
-        let elapsed = -(crossfadeStartTime ?? Date()).timeIntervalSinceNow
-        // Track-seconds of the trimmed incoming buffer consumed: pad plays first
-        // (real seconds), then audio at the blend rate.
-        let consumedTrack = max(0, elapsed - blendPadDelay) * Double(blendTempoRate)
-        let remaining = max(0.1, actualIncomingDuration - consumedTrack)
-        // True playback timestamp in full-song coordinates = cue offset + consumed!
-        seekOffset = min(fullDur, incomingCueOffset + consumedTrack)
         // Sample 0 of the scheduled incoming buffer begins with `blendPadDelay`
         // real seconds of silence (= blendPadDelay * blendTempoRate track-seconds),
         // followed by source audio starting at `incomingCueOffset`.
-        scheduledBaseOffset = incomingCueOffset - (blendPadDelay * Double(blendTempoRate))
+        let padTrackSeconds = blendPadDelay * Double(blendTempoRate)
+        // Track-seconds of the trimmed incoming buffer consumed — read from the deck's
+        // sample clock because the blend rate varied (tempo glide + phase-lock).
+        let consumedTrack: Double
+        if let incomingRenderedSec {
+            consumedTrack = max(0, incomingRenderedSec - padTrackSeconds)
+        } else {
+            let elapsed = -(crossfadeStartTime ?? Date()).timeIntervalSinceNow
+            consumedTrack = max(0, elapsed - blendPadDelay) * Double(blendTempoRate)
+        }
+        let remaining = max(0.1, actualIncomingDuration - consumedTrack)
+        // True playback timestamp in full-song coordinates = cue offset + consumed!
+        seekOffset = min(fullDur, incomingCueOffset + consumedTrack)
+        scheduledBaseOffset = incomingCueOffset - padTrackSeconds
         audibleFloor = max(0, incomingCueOffset)
         needsReseekOnResume = false
         trackStartTime = Date()
         refreshOutputLatency(scheduleFollowUp: false)
 
-        if abs(blendTempoRate - 1.0) < 0.001 {
+        // The master-tempo glide lands the incoming on its natural tempo; only
+        // ease back if it didn't (keylock stays engaged either way — no bypass flip).
+        let landedRate = max(0.25, min(1.5, currentTimePitch.rate))
+        remainingAtStart = remaining
+        engageKeylock(otherTimePitch)
+        if abs(landedRate - 1.0) < 0.003 {
             currentRate = 1.0
-            remainingAtStart = remaining
             currentTimePitch.rate = 1.0
-            currentTimePitch.bypass = true
-            otherTimePitch.rate = 1.0
-            otherTimePitch.bypass = true
         } else {
-            // Glide back to natural tempo smoothly — duration scales with tempo delta
-            // (4s for tiny tweaks up to 8s for wider stretches) so recovery is imperceptible.
-            let delta = Double(abs(blendTempoRate - 1.0))
+            let delta = Double(abs(landedRate - 1.0))
             let glideDuration = 4.0 + min(4.0, delta * 35.0)
-            currentRate = blendTempoRate
-            remainingAtStart = remaining
-            currentTimePitch.bypass = false
-            currentTimePitch.rate = blendTempoRate
-            otherTimePitch.rate = 1.0
-            otherTimePitch.bypass = true
-            startTempoRamp(node: currentTimePitch, from: blendTempoRate, to: 1.0, duration: glideDuration) { [weak self] in
-                self?.currentTimePitch.bypass = true
+            currentRate = landedRate
+            startTempoRamp(node: currentTimePitch, from: landedRate, to: 1.0, duration: glideDuration) { [weak self] in
                 self?.currentRate = 1.0
             }
         }
@@ -2819,7 +3062,7 @@ class MixAudioEngine {
         // Arm default phrase-aligned fallback BEFORE notifying ViewModel so that
         // `onCrossfadeCompleted -> scheduleCrossfadeWarmup -> rescheduleForNextTrack`
         // ALWAYS wins with the true next-track analysis instead of getting overwritten!
-        let maxFade = max(config.crossfadeDuration * 1.2, 12.0)
+        let maxFade = config.generousCrossfadeEstimate
         beatAlignedCrossfadeTime = computeBeatAlignedCrossfadeTime(
             duration: fullDur,
             rate: 1.0,

@@ -27,6 +27,18 @@ class PlayerViewModel {
         }
     }
     var currentVolume: Float = 1.0
+    /// The transition style chosen for the blend currently in progress
+    /// (nil when not mixing). Drives the playing pill's transition-method label.
+    private(set) var activeTransitionStyle: TransitionStyle?
+    /// Beatmatch Only mode: force only Beatmatch Blend transitions (full
+    /// beatmatch). Hold B 3s to activate; tap B again to turn off.
+    var beatmatchOnly: Bool = false {
+        didSet { crossfader.beatmatchOnly = beatmatchOnly }
+    }
+
+    /// Song dragged onto the 21:9 stage to arm as the next transition.
+    /// Does NOT reorder `mixQueue` — album order / current index are untouched.
+    private(set) var preparedTransitionTrack: TrackAsset?
     /// Incremented on every scroll/drag/mute interaction so the volume rail wakes
     /// even when pushing against 0% or 100%.
     var volumeInteractionTick: Int = 0
@@ -64,7 +76,7 @@ class PlayerViewModel {
     var clusterLibrary: ClusterLibrary?
     private let audioEngine: MixAudioEngine
     private let trackAnalyzer: TrackAnalyzer
-    private let crossfader: Crossfader
+    private var crossfader: Crossfader
     private let config: AudioConfig
 
     // MARK: - Import State
@@ -173,6 +185,9 @@ class PlayerViewModel {
 
     /// Lyric files a drop may attach: .lrc + .clarc.
     static let droppedLrcExtensions: Set<String> = ["lrc", "clarc"]
+
+    /// Audio extensions accepted as a dragged song to arm a transition.
+    static let droppedAudioExtensions: Set<String> = ["mp3", "wav", "m4a", "flac", "aac", "caf", "ogg", "aif"]
     /// Lyric read precedence per directory (CLARC newer — tried first).
     static let lyricFileExtensions = ["clarc", "lrc"]
 
@@ -679,6 +694,9 @@ class PlayerViewModel {
         audioEngine.onCrossfadeCompleted = { [weak self] in
             self?.completePendingSwitch()
         }
+        audioEngine.onCrossfadeStarted = { [weak self] style in
+            self?.activeTransitionStyle = style
+        }
     }
 
     /// Runs the pending track-switch completion only once the engine has actually
@@ -689,6 +707,7 @@ class PlayerViewModel {
     private func completePendingSwitch() {
         guard let pending = pendingSwitchCompletion else { return }
         pendingSwitchCompletion = nil
+        activeTransitionStyle = nil
         // The engine has swapped players — drop the incoming lyric override
         // so the real clock drives the (already loaded) new song's lyrics.
         lyricTimeOverride = nil
@@ -981,6 +1000,31 @@ class PlayerViewModel {
         mixQueue = queue
     }
 
+    /// Drops a song onto the 21:9 stage to arm it as the next transition.
+    /// "Prepare to transition" — re-arms + pre-decodes the crossfade to this
+    /// song WITHOUT starting it and WITHOUT reordering `mixQueue`: album order
+    /// and `currentIndex` are untouched. Shows it in the Next pill. Reuses a
+    /// queued entry or builds a `TrackAsset` from disk + cached analysis.
+    func prepareTransitionTo(url: URL) {
+        guard let queue = mixQueue, let current = queue.currentTrack else { return }
+        guard url != current.url else { return }
+        let track: TrackAsset = queue.tracks.first(where: { $0.url == url })
+            ?? makeTrackAsset(from: url, playlistFolder: playlistFolderURL)
+        preparedTransitionTrack = track
+        // Picked next song from another album that isn't analyzed: analyze it.
+        if track.analysis == nil { analyzeSongIfNeeded(url: track.url) }
+        scheduleCrossfadeWarmup()
+    }
+
+    /// Re-arms the upcoming transition (e.g. after toggling Beatmatch Only).
+    func scheduleCrossfadeWarmupRearm() { scheduleCrossfadeWarmup() }
+
+    /// Track that will play next: a song armed onto the 21:9 stage wins;
+    /// otherwise the natural next in queue order. `mixQueue` is never reordered.
+    var nextUpTrack: TrackAsset? {
+        preparedTransitionTrack ?? mixQueue?.nextTrack
+    }
+
     func jumpToTrack(at index: Int) {
         guard var queue = mixQueue, index >= 0, index < queue.tracks.count else { return }
         guard index != queue.currentIndex else { return }
@@ -1237,6 +1281,9 @@ class PlayerViewModel {
 
         let outgoingURL = outgoing.url
         let targetTrack = queue.tracks[index]
+        // If the picked next song (even from another album) isn't analyzed,
+        // analyze it so the transition can be beat/energy-matched.
+        if targetTrack.analysis == nil { analyzeSongIfNeeded(url: targetTrack.url) }
         // Warm the incoming decode during the downbeat hold so lossless/long files
         // never stall the main thread right on the bar-aligned handoff.
         let warmParams = crossfader.computeCrossfadeParams(
@@ -1682,7 +1729,7 @@ class PlayerViewModel {
     private func scheduleCrossfadeWarmup() {
         crossfadeWarmupTimer?.invalidate()
         guard let queue = mixQueue, queue.count > 1,
-              let current = queue.currentTrack, let next = queue.nextTrack,
+              let current = queue.currentTrack, let next = nextUpTrack,
               next.url != current.url else { return }
         // If current or next track is missing valid analysis (e.g. user jumped ahead
         // in a large pack before background analysis reached it), reprioritize now.
@@ -1721,7 +1768,7 @@ class PlayerViewModel {
         crossfadeWarmupTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             guard let self,
                   self.mixQueue?.currentTrack?.url == currentURL,
-                  let q = self.mixQueue, let nxt = q.nextTrack, nxt.url == nextURL else { return }
+                  let nxt = self.nextUpTrack, nxt.url == nextURL else { return }
             self.audioEngine.prepareCrossfadeBuffer(
                 incomingURL: nxt.url,
                 params: params,
@@ -2457,7 +2504,7 @@ class PlayerViewModel {
         print("[PlayerViewModel] CROSSFADE-SRC=handleTrackEnd blendPending=\(blendPending) track=\(currentName)")
 
         // Crossfade to next track automatically
-        if let nextTrack = queue.nextTrack,
+        if let nextTrack = nextUpTrack,
            let outgoingTrack = queue.currentTrack {
             let nextName = nextTrack.fileName
             log("Crossfading to: \(nextName)")
@@ -2483,17 +2530,36 @@ class PlayerViewModel {
                 incomingAnalysis: nextTrack.analysis
             )
             announceIntroSkip(params: params)
-            guard started else { return }
+            guard started else {
+                // Engine refused the blend — roll back so the VM never strands in .autoMix.
+                playerState = .playing
+                return
+            }
 
-            queue.advanceToNext()
+            // Land on the track actually playing so Cella shows the right song.
+            if preparedTransitionTrack != nil,
+               let idx = queue.tracks.firstIndex(where: { $0.url == nextTrack.url }) {
+                queue.currentIndex = idx
+            } else if preparedTransitionTrack != nil,
+                      queue.tracks.contains(where: { $0.url == nextTrack.url }) == false {
+                // Prepared song isn't in `mixQueue.tracks`: it IS what's playing,
+                // so make it current (insert as next) — don't advance to an
+                // unrelated song. `mixQueue.tracks` order is otherwise untouched.
+                let insertAt = min(queue.currentIndex + 1, queue.tracks.count)
+                queue.tracks.insert(nextTrack, at: insertAt)
+                queue.currentIndex = insertAt
+            } else {
+                queue.advanceToNext()
+            }
             mixQueue = queue
+            preparedTransitionTrack = nil
 
             pendingSwitchCompletion = { [weak self] in
                 if self?.playerState == .autoMix {
                     self?.playerState = .playing
                     self?.log("Now playing: \(nextName)")
-                    // Load lyrics AFTER transition completes
-                    self?.loadLyrics(for: queue.currentTrack?.url ?? nextTrack.url)
+                    // Load lyrics AFTER transition completes (actual playing song).
+                    self?.loadLyrics(for: nextTrack.url)
                     self?.scheduleCrossfadeWarmup()
                 }
             }
@@ -2774,16 +2840,35 @@ class PlayerViewModel {
 
         let total = queue.tracks.count
         let startIdx = queue.currentIndex
+
+        // Scope analysis by pack type:
+        //  • Cella Structured (.cue per-album): only the currently-playing album.
+        //  • OpenCella (flat playlist): the entire playlist.
+        let packType: CellaPackType = {
+            guard let folder = playlistFolderURL else { return .openCella }
+            return clusterLibrary?.packs.first(where: { $0.url == folder })?.type ?? .openCella
+        }()
+        let isStructured = packType == .structured
+        let currentAlbumDir = queue.currentTrack?.url.deletingLastPathComponent()
+        func inScope(_ track: TrackAsset) -> Bool {
+            guard isStructured, let dir = currentAlbumDir else { return true }
+            return track.url.deletingLastPathComponent() == dir
+        }
+
         var orderedMissing: [URL] = []
         for offset in 0..<total {
             let idx = (startIdx + offset) % total
-            if queue.tracks[idx].analysis == nil {
-                orderedMissing.append(queue.tracks[idx].url)
+            let track = queue.tracks[idx]
+            if track.analysis == nil && inScope(track) {
+                orderedMissing.append(track.url)
             }
         }
+        let scopeLabel = isStructured
+            ? "current album\(currentAlbumDir.map { " (\($0.lastPathComponent))" } ?? "")"
+            : "entire playlist"
         guard let firstMissing = orderedMissing.first else {
             activeAnalysisHeadURL = nil
-            print("[PlayerViewModel] Queue analysis: all \(total) tracks already have valid v\(TrackAnalysis.currentSchemaVersion) analysis")
+            print("[PlayerViewModel] Queue analysis: all \(total) tracks in scope (\(scopeLabel)) already have valid v\(TrackAnalysis.currentSchemaVersion) analysis")
             return
         }
 
@@ -2794,7 +2879,7 @@ class PlayerViewModel {
 
         cacheTask?.cancel()
         activeAnalysisHeadURL = firstMissing
-        print("[PlayerViewModel] Background analysis: \(orderedMissing.count)/\(total) tracks need v\(TrackAnalysis.currentSchemaVersion) analysis (current & next prioritized)")
+        print("[PlayerViewModel] Background analysis: \(orderedMissing.count)/\(total) tracks in scope (\(scopeLabel)) need v\(TrackAnalysis.currentSchemaVersion) analysis (current & next prioritized, pack=\(packType.label))")
         cacheTask = Task.detached(priority: .userInitiated) { [weak self] in
             let analyzer = TrackAnalyzer()
             var analyzedCount = 0
@@ -2835,10 +2920,71 @@ class PlayerViewModel {
                 }
             }
             await MainActor.run { [weak self] in
-                self?.activeAnalysisHeadURL = nil
-                self?.cacheTask = nil
+                guard let self else { return }
+                // After the current album finishes analyzing, reload cache for
+                // Cella players and re-arm transitions between songs in it.
+                self.reloadAnalysisCacheAndRearm(scopeURLs: orderedMissing)
+                self.activeAnalysisHeadURL = nil
+                self.cacheTask = nil
             }
         }
+    }
+
+    /// Analyzes a single song if it has no cached analysis (e.g. a next song
+    /// picked from another album), then reloads cache for Cella players and
+    /// re-arms the crossfade. No-op when already analyzed. `mixQueue` order
+    /// is untouched.
+    func analyzeSongIfNeeded(url: URL) {
+        if let q = mixQueue, let t = q.tracks.first(where: { $0.url == url }),
+           let a = t.analysis, a.bpm != nil { return }   // already analyzed
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let analyzer = TrackAnalyzer()
+            do {
+                let analysis = try await analyzer.analyze(url: url)
+                await MainActor.run { [weak self] in
+                    guard let self, var q = self.mixQueue else { return }
+                    if let idx = q.tracks.firstIndex(where: { $0.url == url }) {
+                        q.tracks[idx].analysis = analysis
+                        self.mixQueue = q
+                        self.analyzedTrackCount = q.tracks.filter { $0.analysis != nil }.count
+                    }
+                    // Keep the armed "next" snapshot in sync so `nextUpTrack`
+                    // reflects analysis for the Ready badge + re-arm.
+                    if self.preparedTransitionTrack?.url == url {
+                        self.preparedTransitionTrack?.analysis = analysis
+                    }
+                    if self.playerState == .playing { self.scheduleCrossfadeWarmup() }
+                }
+            } catch {
+                print("[PlayerViewModel] analyzeSongIfNeeded failed \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Re-reads generated `.cellax` cache for `scopeURLs`, refreshes in-memory
+    /// analysis + Cella players, then re-arms the crossfade so transitions
+    /// between songs in the now-analyzed album are prepared. `mixQueue` order
+    /// is untouched.
+    func reloadAnalysisCacheAndRearm(scopeURLs: [URL]) {
+        guard var q = mixQueue else { return }
+        var changed = false
+        for url in scopeURLs {
+            guard let idx = q.tracks.firstIndex(where: { $0.url == url }),
+                  let cached = AnalysisCache.load(for: url) else { continue }
+            q.tracks[idx].analysis = cached
+            changed = true
+        }
+        if changed {
+            mixQueue = q
+            analyzedTrackCount = q.tracks.filter { $0.analysis != nil }.count
+        }
+        // Reload cache for Cella players.
+        if let current = q.currentTrack, let cached = AnalysisCache.load(for: current.url) {
+            audioEngine.refreshCurrentTrackAnalysis(cached)
+        }
+        // Prepare transition between songs in the now-analyzed album.
+        if playerState == .playing { scheduleCrossfadeWarmup() }
     }
 
 }
