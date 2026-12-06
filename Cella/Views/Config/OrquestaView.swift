@@ -10,6 +10,8 @@ import SwiftUI
 struct OrquestaView: View {
     var viewModel: PlayerViewModel
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("surroundMode") private var surroundMode: String = SurroundMode.off.rawValue
     @AppStorage("orquestaPresetID") private var presetID: String = OrquestaPreset.storageKeyEmpty
@@ -21,13 +23,11 @@ struct OrquestaView: View {
     }
 
     private let cardRadius: CGFloat = 18
-    private let cardPadding: CGFloat = 40
+    private let cardPadding: CGFloat = 32
 
     @State private var hoveredSeat: Int?
     @State private var animPhase: Double = 0
     @State private var burstTimer: Timer?
-    @State private var pressedPreset: String?
-    @State private var stageFlash: Double = 0
 
     private let bandLift: CGFloat = 0.45
     private let maxGain: Float = 6
@@ -50,9 +50,8 @@ struct OrquestaView: View {
             header
 
             stage
-                .frame(minHeight: 260)
+                .frame(minHeight: 268)
                 .animation(.smooth, value: viewModel.currentPreset)
-                .onTapGesture { } // absorb tap-through on empty stage space
 
             presetRow
 
@@ -67,26 +66,24 @@ struct OrquestaView: View {
         .clipShape(RoundedRectangle(cornerRadius: cardRadius))
         .overlay(
             RoundedRectangle(cornerRadius: cardRadius)
-                .stroke(.white.opacity(0.2), lineWidth: 1)
+                .strokeBorder(.white.opacity(0.2), lineWidth: 1)
         )
         .onAppear {
             syncStoredSurround()
             syncStoredPreset()
-            startBreathing()
+            updateBreathingState()
+        }
+        .onChange(of: scenePhase) { _, _ in
+            updateBreathingState()
+        }
+        .onChange(of: reduceMotion) { _, _ in
+            updateBreathingState()
         }
         .onChange(of: surroundMode) { _, _ in
             triggerBurst()
         }
         .onChange(of: viewModel.currentPreset.id) { _, _ in
             triggerBurst()
-            withAnimation(.easeOut(duration: 0.6)) {
-                stageFlash = 1.0
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                withAnimation(.easeIn(duration: 0.4)) {
-                    stageFlash = 0
-                }
-            }
         }
         .onDisappear {
             stopBreathing()
@@ -97,8 +94,16 @@ struct OrquestaView: View {
 
     // MARK: - Breathing Animation
 
+    private func updateBreathingState() {
+        if reduceMotion || scenePhase != .active {
+            stopBreathing()
+        } else {
+            startBreathing()
+        }
+    }
+
     private func startBreathing() {
-        stopBreathing()
+        guard animTimer == nil, !reduceMotion, scenePhase == .active else { return }
         animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { _ in
             withAnimation(.linear(duration: 1.0 / 30.0)) {
                 animPhase += 0.065
@@ -109,11 +114,15 @@ struct OrquestaView: View {
     private func stopBreathing() {
         animTimer?.invalidate()
         animTimer = nil
+        burstTimer?.invalidate()
+        burstTimer = nil
     }
 
     /// Fast burst on mode switch — runs at 3× speed for 0.8s, then settles.
     private func triggerBurst() {
         burstTimer?.invalidate()
+        burstTimer = nil
+        guard !reduceMotion, scenePhase == .active else { return }
         var elapsed = 0.0
         burstTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { timer in
             elapsed += 1.0 / 60.0
@@ -122,6 +131,7 @@ struct OrquestaView: View {
             }
             if elapsed >= 0.8 {
                 timer.invalidate()
+                burstTimer = nil
             }
         }
     }
@@ -163,17 +173,22 @@ struct OrquestaView: View {
             let w = geo.size.width
             let h = geo.size.height
             let cx = w / 2
-            let baseY = h - 22
-            let arcR = min(w * 0.44, h * 0.62)
+            let baseY = h - 36
+            let maxRForWidth = (w / 2 - 28) / (1 + bandLift)
+            let maxRForHeight = (baseY - 30) / (1 + bandLift)
+            let arcR = max(44, min(maxRForWidth, maxRForHeight))
             let lift = arcR * bandLift
 
             ZStack {
                 stageFloor(cx: cx, baseY: baseY, arcR: arcR)
                     .shadow(color: theme.haloPrimary.opacity(0.18 * glowIntensity), radius: 22 * glowIntensity)
+                    .allowsHitTesting(false)
 
                 arcLine(baseline: arcR, padded: false, cx: cx, baseY: baseY, lift: lift, arcR: arcR)
+                    .allowsHitTesting(false)
 
                 glowVeil(cx: cx, baseY: baseY, arcR: arcR, lift: lift)
+                    .allowsHitTesting(false)
 
                 // Performer seats — the EQ bands.
                 ForEach(frequencies.indices, id: \.self) { i in
@@ -185,21 +200,23 @@ struct OrquestaView: View {
                         y: baseY - arcR * sin(angle)
                     )
                     seatStem(from: basePoint, to: pos, gain: gain, index: i)
+                        .allowsHitTesting(false)
+                    frequencyLabel(i, angle: angle, from: basePoint)
+                        .allowsHitTesting(false)
                     seat(
                         index: i,
                         angle: angle,
                         position: pos,
                         gain: gain
                     )
-                    frequencyLabel(i, angle: angle, from: basePoint)
                 }
 
                 resetSeat(cx: cx, baseY: baseY, arcR: arcR, lift: lift)
 
                 podium(cx: cx, baseY: baseY)
+                    .allowsHitTesting(false)
             }
             .frame(width: w, height: h)
-            .contentShape(Rectangle())
         }
     }
 
@@ -325,6 +342,8 @@ struct OrquestaView: View {
     @ViewBuilder
     private func seat(index: Int, angle: Double, position: CGPoint, gain: Float) -> some View {
         // Locked display seat: hover readout only, no drag, no solo.
+        // Hit box, hover, and tooltip overlay MUST precede `.position(...)` so they
+        // bind to the seat's circle instead of expanding across the entire stage.
         let isHover = hoveredSeat == index
         let size: CGFloat = isHover ? 13 : 10
         let boosted = gain > 0
@@ -352,28 +371,34 @@ struct OrquestaView: View {
                 color: (isHover ? theme.haloPrimary : theme.dotActive).opacity(0.8 * glowIntensity),
                 radius: 6
             )
-            .position(position)
-            .onHover { hovering in
-                withAnimation(.snappy(duration: 0.12)) {
-                    hoveredSeat = hovering ? index : nil
+            .frame(width: 24, height: 24)
+            .contentShape(Circle())
+            .overlay(alignment: .top) {
+                if isHover {
+                    Text("\(gainLabel(gain)) dB")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(theme.textPrimary)
+                        .fixedSize()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(.white.opacity(0.18)))
+                        .background(Capsule().fill(theme.tabBarBackground.opacity(0.78)))
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 1))
+                        .offset(y: -22)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
                 }
             }
-            .overlay(
-                Group {
-                    if isHover {
-                        Text("\(gainLabel(gain)) dB")
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.textPrimary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(theme.tabBarBackground))
-                            .overlay(Capsule().stroke(cardBorder, lineWidth: 1))
-                            .offset(y: -16)
-                            .transition(.opacity)
+            .onHover { hovering in
+                withAnimation(.snappy(duration: 0.12)) {
+                    if hovering {
+                        hoveredSeat = index
+                    } else if hoveredSeat == index {
+                        hoveredSeat = nil
                     }
-                },
-                alignment: .center
-            )
+                }
+            }
+            .position(position)
     }
 
     private func frequencyLabel(_ i: Int, angle: Double, from base: CGPoint) -> some View {
@@ -385,7 +410,7 @@ struct OrquestaView: View {
     }
 
     private func resetSeat(cx: CGFloat, baseY: CGFloat, arcR: CGFloat, lift: CGFloat) -> some View {
-        let pos = CGPoint(x: cx - arcR - lift * 0.9, y: baseY)
+        let pos = CGPoint(x: max(18, cx - arcR - lift * 0.72), y: baseY)
         return Circle()
             .stroke(
                 theme.textSecondary.opacity(0.4),
@@ -397,9 +422,11 @@ struct OrquestaView: View {
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(theme.textSecondary)
             )
-            .position(pos)
+            .frame(width: 28, height: 28)
+            .contentShape(Circle())
             .help("Reset everything (curve, surround, lighting)")
             .onTapGesture { resetAll() }
+            .position(pos)
     }
 
     private func podium(cx: CGFloat, baseY: CGFloat) -> some View {
@@ -456,7 +483,7 @@ struct OrquestaView: View {
                 }
             }
         )
-        .position(x: cx, y: baseY + 10)
+        .position(x: cx, y: baseY + 2)
     }
 
     // MARK: - Presets
@@ -472,6 +499,7 @@ struct OrquestaView: View {
                     presetChip(preset)
                 }
             }
+            .padding(.vertical, 2)
         }
     }
 
@@ -483,15 +511,17 @@ struct OrquestaView: View {
             HStack(spacing: 5) {
                 Image(systemName: preset.iconName)
                     .font(.system(size: 11))
+                    .foregroundStyle(isSelected ? preset.accentColor : theme.textSecondary)
                 Text(preset.displayName)
                     .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
             }
-            .foregroundStyle(isSelected ? .white : theme.textSecondary)
+            .shadow(color: isSelected ? .black.opacity(0.35) : .clear, radius: 1, y: 0.5)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(
                 RoundedRectangle(cornerRadius: 9)
-                    .fill(isSelected ? preset.accentColor.opacity(0.85) : theme.dotInactive.opacity(0.25))
+                    .fill(isSelected ? preset.accentColor.opacity(0.28) : theme.dotInactive.opacity(0.22))
             )
             .background(
                 RoundedRectangle(cornerRadius: 9)
@@ -501,7 +531,7 @@ struct OrquestaView: View {
                 RoundedRectangle(cornerRadius: 9)
                     .fill(
                         LinearGradient(
-                            colors: [.white.opacity(isSelected ? 0.28 : 0.10), .white.opacity(0.02)],
+                            colors: [.white.opacity(isSelected ? 0.24 : 0.10), .white.opacity(0.02)],
                             startPoint: .top,
                             endPoint: .center
                         )
@@ -510,7 +540,7 @@ struct OrquestaView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9)
-                    .stroke(isSelected ? .white.opacity(0.35) : .white.opacity(0.10), lineWidth: 1)
+                    .strokeBorder(isSelected ? preset.accentColor.opacity(0.8) : .white.opacity(0.10), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -593,6 +623,7 @@ struct OrquestaView: View {
         // Presets are audio profiles only: EQ curve + surround staging. The
         // look never changes — Frutiger Aurora is the one visual language.
         withAnimation(.smooth) {
+            presetID = preset.id
             viewModel.setSoloBand(nil)
             viewModel.selectPreset(preset)
             surroundMode = preset.surround.rawValue

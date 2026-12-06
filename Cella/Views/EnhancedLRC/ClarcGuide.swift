@@ -35,6 +35,7 @@ struct ClarcGuideOverlay: View {
 
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isFocused: Bool
     @State private var step = 0
     @State private var forward = true
 
@@ -69,21 +70,22 @@ struct ClarcGuideOverlay: View {
                     .padding(.horizontal, 22)
                     .padding(.bottom, 16)
             }
-            .frame(width: 560, height: 430)
+            .frame(width: 560, height: 448)
             .aeroCard(radius: CardStyle.radius, wash: 0.08, tint: 0.2)
             .clipShape(RoundedRectangle(cornerRadius: CardStyle.radius))
-            .overlay(
-                RoundedRectangle(cornerRadius: CardStyle.radius)
-                    .stroke(.white.opacity(0.18), lineWidth: 1)
-            )
             .shadow(color: .black.opacity(0.5), radius: 30)
             .contentShape(RoundedRectangle(cornerRadius: CardStyle.radius))
+            .onTapGesture {}
         }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isFocused)
         .onExitCommand { close() }
         .onAppear {
             // Reopening after a tap-out restarts the tour at page 1.
             forward = true
             step = 0
+            isFocused = true
         }
     }
 
@@ -114,19 +116,23 @@ struct ClarcGuideOverlay: View {
         HStack(spacing: 14) {
             GuideTile(icon: pages[step].icon, size: 46, iconSize: 20)
 
-            Text(pages[step].title)
-                .font(.system(size: 20, weight: .bold, design: .rounded))
-                .foregroundStyle(theme.textPrimary)
-                .lineLimit(2, reservesSpace: false)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .id("clarc-guide-title-\(step)")
-                .transition(
-                    reduceMotion ? .opacity :
-                        .asymmetric(
-                            insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
-                            removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)
-                        )
-                )
+            ZStack(alignment: .leading) {
+                Text(pages[step].title)
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2, reservesSpace: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .id("clarc-guide-title-\(step)")
+                    .transition(
+                        reduceMotion ? .opacity :
+                            .asymmetric(
+                                insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
+                                removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)
+                            )
+                    )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
 
             Text("\(step + 1) of \(pageCount)")
                 .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -181,7 +187,7 @@ struct ClarcGuideOverlay: View {
 
             Spacer()
 
-            HStack(spacing: 7) {
+            HStack(spacing: 0) {
                 ForEach(0..<pageCount, id: \.self) { index in
                     Button {
                         jump(to: index)
@@ -190,6 +196,9 @@ struct ClarcGuideOverlay: View {
                             .fill(index == step ? theme.dotActive : theme.textSecondary.opacity(0.3))
                             .frame(width: index == step ? 18 : 6, height: 6)
                             .animation(.snappy, value: step)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Page \(index + 1)")
@@ -241,17 +250,20 @@ struct ClarcGuideOverlay: View {
     @ViewBuilder
     private var pageBody: some View {
         ZStack(alignment: .top) {
-            switch step {
-            case 0: magicPage
-            case 1: metadataPage
-            case 2: lyricTimingPage
-            case 3: attributionPage
-            default: conversionPage
+            Group {
+                switch step {
+                case 0: magicPage
+                case 1: metadataPage
+                case 2: lyricTimingPage
+                case 3: attributionPage
+                default: conversionPage
+                }
             }
+            .id("clarc-guide-page-\(step)")
+            .transition(reduceMotion ? .opacity : pageTransition)
         }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .id("clarc-guide-page-\(step)")
-        .transition(reduceMotion ? .opacity : pageTransition)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .clipped()
         .animation(.snappy, value: step)
     }
 
@@ -384,16 +396,17 @@ struct ClarcGuideOverlay: View {
                 .padding(.top, 2)
 
             specimen([
-                SpecLine(text: "[ti: …] → title: …", lead: "[ti:]"),
-                SpecLine(text: "[ar: A & B] → artist.1: …, artist.2: …", lead: "[ar:]"),
-                SpecLine(text: "[al: …] → album: …", lead: "[al:]"),
-                SpecLine(text: "[length:5:08] → duration: 05:08", lead: "[length:]"),
+                SpecLine(text: "[ti: …] → title: …", lead: "[ti: …]"),
+                SpecLine(text: "[ar: A & B] → artist.1: …, artist.2: …", lead: "[ar: A & B]"),
+                SpecLine(text: "[al: …] → album: …", lead: "[al: …]"),
+                SpecLine(text: "[length:5:08] → duration: 05:08", lead: "[length:5:08]"),
             ])
 
             Text("Apply an old [offset:] into the stamps first — CLARC has no offset key. Timestamps and text copy over unchanged.")
                 .font(.system(size: 11.5))
                 .foregroundStyle(theme.textSecondary)
                 .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -413,6 +426,7 @@ struct ClarcGuideOverlay: View {
                 specRow(rows[index])
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
@@ -453,7 +467,9 @@ struct ClarcGuideOverlay: View {
                     .bold()
             case .plain:
                 if let lead = line.lead, let range = line.text.range(of: lead) {
-                    Text(line.text[..<range.upperBound])
+                    Text(line.text[..<range.lowerBound])
+                        .foregroundStyle(theme.textPrimary.opacity(0.85)) +
+                    Text(line.text[range])
                         .foregroundStyle(theme.dotActive)
                         .bold() +
                     Text(line.text[range.upperBound...])

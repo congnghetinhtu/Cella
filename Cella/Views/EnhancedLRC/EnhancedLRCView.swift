@@ -1,60 +1,59 @@
 import SwiftUI
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import UniformTypeIdentifiers
 
 struct EnhancedLRCView: View {
     @ObservedObject var viewModel: EnhancedLRCViewModel
     @Binding var pendingAudioURL: URL?
     @Binding var hasAudio: Bool
+    /// Cella player — source of the currently playing / paused song.
+    var cellaPlayer: PlayerViewModel?
     @Environment(\.theme) private var theme
     @State private var keyMonitor: Any?
     @State private var isLoading = false
     // First-visit format guide: auto-opens once per install (clarcGuideSeen);
-    // clarcGuideUp gates the R/M key monitor while the overlay is up.
+    // clarcGuideUp gates the keyboard monitor while the overlay is up.
     @AppStorage("clarcGuideSeen") private var clarcGuideSeen = false
     @State private var clarcGuideUp = false
     @State private var showBulkPaste = false
     @State private var bulkText = ""
-    /// Inline metadata-adjustment panel below the meta bar.
     @State private var showingMetaEditor = false
-    /// Last user tap/drag in the lines list — auto-follow pauses 8s after.
     @State private var lastListInteraction = Date.distantPast
-    /// True while a follow-scroll is in flight (its geometry change must
-    /// not count as user interaction).
     @State private var programmaticScroll = false
+    @State private var scrollGen = 0
+    @State private var autoGuideTask: Task<Void, Never>?
+    @State private var editingLineID: UUID?
 
     private let sectionPadding = EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
     private let contentPadding: CGFloat = 12
 
-    private var cardBorder: some ShapeStyle {
-        theme.textSecondary.opacity(CardStyle.borderOpacity)
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 8) {
             headerBar
 
-            Divider().background(cardBorder)
-
             if let err = viewModel.loadError {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
                     Text(err)
-                        .font(.system(size: 11))
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(2)
+                    Spacer()
                 }
-                .foregroundStyle(.red)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, CardStyle.horizontalPadding)
-                .padding(.vertical, 8)
-                Divider().background(cardBorder)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.16)))
+                .background(RoundedRectangle(cornerRadius: 10).fill(.ultraThinMaterial))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.red.opacity(0.35), lineWidth: 1))
             }
 
             if viewModel.currentTrackURL != nil {
                 playbackControls
-                Divider().background(cardBorder)
             }
 
             if !viewModel.metadata.isEmpty && viewModel.currentTrackURL != nil {
@@ -74,10 +73,13 @@ struct EnhancedLRCView: View {
                             withAnimation(.snappy) { showingMetaEditor = false }
                         },
                         onCancel: { withAnimation(.snappy) { showingMetaEditor = false } })
-                    Divider().background(cardBorder)
-                } else {
-                    Divider().background(cardBorder)
+                    .id(viewModel.currentTrackURL)
                 }
+            }
+
+            if viewModel.isRecording && !viewModel.lines.isEmpty {
+                recordingTeleprompter
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             if isLoading {
@@ -92,40 +94,22 @@ struct EnhancedLRCView: View {
 
             bottomBar
         }
+        .animation(.snappy, value: viewModel.isRecording)
         .padding(.horizontal, CardStyle.horizontalPadding)
         .padding(.vertical, CardStyle.verticalPadding)
         .onAppear {
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak viewModel] event in
-                guard let viewModel, viewModel.currentTrackURL != nil else { return event }
-                // Format guide up at the window root — R/M waits.
-                if clarcGuideUp { return event }
-                // Typing in paste box / line fields — let R/M type, don't record.
-                if NSApp.keyWindow?.firstResponder is NSTextView { return event }
-                // Behind the bulk-paste sheet, or with Command held (menu
-                // shortcuts like Cmd+R): never record.
-                if showBulkPaste { return event }
-                if event.modifierFlags.contains(.command) { return event }
-                // R = kVK_ANSI_R (19), M = kVK_ANSI_M (12) — Carbon virtual key codes.
-                if event.keyCode == 19 {
-                    viewModel.toggleRecording()
-                    return nil
-                }
-                if viewModel.isRecording, event.keyCode == 12 {
-                    viewModel.recordLine(eventTime: event.timestamp)
-                    return nil
-                }
-                return event
-            }
+            installKeyMonitor()
+            hasAudio = viewModel.currentTrackURL != nil
+            maybeAutoShowClarcGuide()
         }
         .onDisappear {
-            if let keyMonitor {
-                NSEvent.removeMonitor(keyMonitor)
-            }
-            keyMonitor = nil
+            autoGuideTask?.cancel()
+            autoGuideTask = nil
+            editingLineID = nil
+            removeKeyMonitor()
         }
-        .onChange(of: pendingAudioURL?.path) { _, newPath in
-            guard let newPath,
-                  pendingAudioURL != nil else { return }
+        .onChange(of: pendingAudioURL?.path, initial: true) { _, newPath in
+            guard let newPath, pendingAudioURL != nil else { return }
             let url = URL(fileURLWithPath: newPath)
             pendingAudioURL = nil
             Task {
@@ -136,14 +120,10 @@ struct EnhancedLRCView: View {
         }
         .onChange(of: viewModel.currentTrackURL) { _, url in
             hasAudio = url != nil
-        }
-        .onAppear {
-            hasAudio = viewModel.currentTrackURL != nil
-            maybeAutoShowClarcGuide()
+            showingMetaEditor = false
+            editingLineID = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: .clarcGuideRequest)) { note in
-            // True/false mirror: the guide overlay retires the R/M swallow
-            // exactly when it is dismissed at the window root.
             clarcGuideUp = note.object as? Bool ?? false
         }
         .sheet(item: $viewModel.pendingConversion) { pending in
@@ -158,12 +138,90 @@ struct EnhancedLRCView: View {
         }
     }
 
-    // MARK: - Format guide (first visit + "?")
+    // MARK: - Keyboard Monitor (exact Carbon keyCodes)
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak viewModel] event in
+            guard let viewModel, viewModel.currentTrackURL != nil else { return event }
+            if clarcGuideUp || showBulkPaste || showingMetaEditor || editingLineID != nil { return event }
+            if viewModel.pendingConversion != nil || NSApp.modalWindow != nil || event.window?.isSheet == true { return event }
+            if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+            if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
+                return event
+            }
+
+            let code = Int(event.keyCode)
+
+            // R — Toggle Recording (no key repeat)
+            if code == kVK_ANSI_R {
+                if !event.isARepeat {
+                    viewModel.toggleRecording()
+                }
+                return nil
+            }
+
+            // Space — Play / Pause (no key repeat)
+            if code == kVK_Space {
+                if !event.isARepeat {
+                    viewModel.togglePlayback()
+                }
+                return nil
+            }
+
+            // While recording: M / Return stamps, Backspace re-dos previous line, Up/Down nudges cursor
+            if viewModel.isRecording {
+                if code == kVK_ANSI_M || code == kVK_Return {
+                    if !event.isARepeat {
+                        viewModel.recordLine(eventTime: event.timestamp)
+                    }
+                    return nil
+                }
+                if code == kVK_Delete {
+                    if !event.isARepeat {
+                        viewModel.stepRecordingBack()
+                    }
+                    return nil
+                }
+                if code == kVK_UpArrow {
+                    viewModel.moveRecordingCursor(delta: -1)
+                    return nil
+                }
+                if code == kVK_DownArrow {
+                    viewModel.moveRecordingCursor(delta: 1)
+                    return nil
+                }
+            }
+
+            // Left / Right arrows — quick ±2s seek for precision auditioning
+            if code == kVK_LeftArrow {
+                viewModel.seek(to: max(0, viewModel.liveAudibleTime() - 2.0))
+                return nil
+            }
+            if code == kVK_RightArrow {
+                viewModel.seek(to: min(viewModel.duration, viewModel.liveAudibleTime() + 2.0))
+                return nil
+            }
+
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        keyMonitor = nil
+    }
+
+    // MARK: - Format Guide
 
     private func maybeAutoShowClarcGuide() {
         guard !clarcGuideSeen else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            guard !clarcGuideSeen else { return }
+        autoGuideTask?.cancel()
+        autoGuideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, !clarcGuideSeen else { return }
             requestClarcGuide()
         }
     }
@@ -177,48 +235,66 @@ struct EnhancedLRCView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 openFilePicker()
             } label: {
                 Label("Open Audio", systemImage: "doc.badge.plus")
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle(prominent: true))
 
+            // Add the song currently playing / paused in the Cella tab.
+            if currentCellaSongURL != nil {
+                Button {
+                    addCurrentCellaSong()
+                } label: {
+                    Label("Add Current Song", systemImage: "music.note")
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(AeroButtonStyle(prominent: false))
+                .help("Add the song currently playing or paused in the Cella tab")
+            }
+
             if !viewModel.trackName.isEmpty {
-                Text(viewModel.trackName)
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(viewModel.trackName)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if viewModel.currentTrackURL != nil && viewModel.loadError == nil {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(theme.dotActive)
+                                .frame(width: 5, height: 5)
+                            Text("Hardware-synced with Cella")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(theme.textSecondary.opacity(0.8))
+                                .lineLimit(1)
+                        }
+                    }
+                }
             }
 
             Spacer()
 
             if viewModel.isRecording {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 6, height: 6)
-                        .overlay(
-                            Circle()
-                                .fill(Color.red.opacity(0.4))
-                                .frame(width: 6, height: 6)
-                                .scaleEffect(2.0)
-                                .opacity(0)
-                                .animation(
-                                    .easeOut(duration: 1.0).repeatForever(autoreverses: false),
-                                    value: viewModel.isRecording
-                                )
-                        )
-                    Text("Recording")
-                        .font(.system(size: 11, weight: .medium))
+                HStack(spacing: 5) {
+                    RecordingPulseDot()
+                    Text("REC  \(min(viewModel.recordingCursorIndex + 1, max(1, viewModel.lines.count)))/\(viewModel.lines.count)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.red)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(Color.red.opacity(0.1))
+                .background(Color.red.opacity(0.12))
                 .clipShape(Capsule())
             }
 
@@ -230,33 +306,46 @@ struct EnhancedLRCView: View {
                     systemImage: viewModel.isRecording ? "stop.circle.fill" : "record.circle"
                 )
                 .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroRecordButtonStyle(recording: viewModel.isRecording))
-            .disabled(viewModel.currentTrackURL == nil)
-            .opacity(viewModel.currentTrackURL == nil ? 0.4 : 1.0)
+            .disabled(viewModel.currentTrackURL == nil || viewModel.lines.isEmpty)
+            .help("Press R to start/stop live tap-timing · M or Return stamps each line")
 
             Button {
                 viewModel.saveLrc()
             } label: {
-                Label("Save", systemImage: "square.and.arrow.down")
-                    .font(.system(size: 13, weight: .medium))
+                HStack(spacing: 4) {
+                    Label("Save", systemImage: "square.and.arrow.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if viewModel.hasUnsavedChanges {
+                        Circle()
+                            .fill(theme.dotActive)
+                            .frame(width: 5, height: 5)
+                    }
+                }
             }
             .buttonStyle(AeroButtonStyle())
             .disabled(viewModel.currentTrackURL == nil)
-            .opacity(viewModel.currentTrackURL == nil ? 0.4 : 1.0)
 
             Button {
                 _ = viewModel.exportLyrics()
             } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle())
             .disabled(viewModel.currentTrackURL == nil)
-            .opacity(viewModel.currentTrackURL == nil ? 0.4 : 1.0)
 
             if viewModel.currentTrackURL != nil {
                 Button {
+                    showingMetaEditor = false
+                    editingLineID = nil
                     viewModel.closeEditor()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -270,99 +359,179 @@ struct EnhancedLRCView: View {
         .padding(sectionPadding)
     }
 
-    // MARK: - Playback Controls
+    // MARK: - Playback & Sync Controls
 
     private var playbackControls: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 24) {
-                Button {
-                    viewModel.seek(to: max(0, viewModel.currentTime - 5))
-                } label: {
-                    Image(systemName: "gobackward.5")
-                        .font(.system(size: 16))
-                }
-                .buttonStyle(.plain)
+        VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Button {
+                        viewModel.seek(to: max(0, viewModel.liveAudibleTime() - 5))
+                    } label: {
+                        Image(systemName: "gobackward.5")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Back 5s (← for -2s)")
 
-                Button {
-                    viewModel.togglePlayback()
-                } label: {
-                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 24))
-                }
-                .buttonStyle(.plain)
+                    Button {
+                        viewModel.togglePlayback()
+                    } label: {
+                        Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Play / Pause (Space)")
 
-                Button {
-                    viewModel.seek(to: min(audioDuration, viewModel.currentTime + 5))
-                } label: {
-                    Image(systemName: "goforward.5")
-                        .font(.system(size: 16))
+                    Button {
+                        viewModel.seek(to: min(viewModel.duration, viewModel.liveAudibleTime() + 5))
+                    } label: {
+                        Image(systemName: "goforward.5")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Forward 5s (→ for +2s)")
                 }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                // Precision centisecond live clock (isolated observer — zero list re-renders!)
+                ClarcPreciseClockText(clock: viewModel.clock)
+                    .fixedSize()
+
+                // Tap-reaction offset & batch shift tools
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text("TAP OFFSET")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary.opacity(0.75))
+                        Button {
+                            viewModel.recordingOffsetMs = max(-300, viewModel.recordingOffsetMs - 25)
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(theme.textPrimary)
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(theme.textSecondary.opacity(0.14)))
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            viewModel.recordingOffsetMs = 0
+                        } label: {
+                            Text(String(format: "%+.0fms", viewModel.recordingOffsetMs))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(abs(viewModel.recordingOffsetMs) > 0.5 ? theme.dotActive : theme.textSecondary)
+                                .frame(minWidth: 46)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to reset tap offset to 0ms (negative stamps earlier to compensate finger lag)")
+                        Button {
+                            viewModel.recordingOffsetMs = min(300, viewModel.recordingOffsetMs + 25)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(theme.textPrimary)
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(theme.textSecondary.opacity(0.14)))
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(theme.textSecondary.opacity(0.08)))
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+
+                    HStack(spacing: 4) {
+                        Text("ALL")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary.opacity(0.75))
+                        Button {
+                            viewModel.shiftAllTimestamps(by: -0.05)
+                        } label: {
+                            Text("-50ms")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(theme.textPrimary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(theme.textSecondary.opacity(0.14)))
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Shift all timed lines 50ms earlier")
+
+                        Button {
+                            viewModel.shiftAllTimestamps(by: 0.05)
+                        } label: {
+                            Text("+50ms")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(theme.textPrimary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(theme.textSecondary.opacity(0.14)))
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Shift all timed lines 50ms later")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(theme.textSecondary.opacity(0.08)))
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
 
-            HStack(spacing: 10) {
-                Text(formatTime(viewModel.currentTime))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(width: 36, alignment: .trailing)
-
-                Slider(
-                    value: Binding(
-                        get: { viewModel.currentTime },
-                        set: { viewModel.seek(to: $0) }
-                    ),
-                    in: 0...max(audioDuration, 1)
-                )
-
-                Text(formatTime(audioDuration))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(width: 36, alignment: .leading)
-            }
+            ClarcScrubBar(
+                clock: viewModel.clock,
+                duration: viewModel.duration,
+                disabled: viewModel.currentTrackURL == nil,
+                compact: false,
+                onSeek: { viewModel.seek(to: $0) }
+            )
 
             HStack(spacing: 6) {
                 Text("Speed")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
-                    .frame(width: 36, alignment: .trailing)
+                    .frame(width: 38, alignment: .trailing)
 
-                ForEach([Float(0.25), 0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
+                ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5], id: \.self) { speed in
                     Button {
                         viewModel.setSpeed(speed)
                     } label: {
                         Text(speed == 1.0 ? "1x" : String(format: "%.2gx", speed))
                             .font(.system(size: 10, weight: viewModel.playbackSpeed == speed ? .semibold : .medium, design: .monospaced))
                             .foregroundStyle(viewModel.playbackSpeed == speed ? .white : theme.textSecondary)
-                            .frame(minWidth: 28)
+                            .frame(minWidth: 32)
                             .padding(.vertical, 3)
                             .background(
                                 viewModel.playbackSpeed == speed
                                     ? theme.dotActive.opacity(0.9)
                                     : theme.textSecondary.opacity(0.08)
                             )
-                            .background(
-                                Capsule()
-                                    .fill(.ultraThinMaterial.opacity(0.5))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [.white.opacity(0.22), .white.opacity(0.02)],
-                                            startPoint: .top,
-                                            endPoint: .center
-                                        )
-                                    )
-                                    .allowsHitTesting(false)
-                            )
                             .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(.white.opacity(0.14), lineWidth: 1)
-                            )
+                            .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
+
+                Spacer()
+
+                Text("Space: Play · R: Rec · M / ⏎: Stamp · ⌫: Redo")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary.opacity(0.65))
             }
         }
         .padding(CardStyle.padding)
@@ -374,34 +543,114 @@ struct EnhancedLRCView: View {
         )
     }
 
+    // MARK: - Live Recording Teleprompter
+
+    private var recordingTeleprompter: some View {
+        let cursor = viewModel.recordingCursorIndex
+        let prevLine = (cursor > 0 && cursor - 1 < viewModel.lines.count) ? viewModel.lines[cursor - 1] : nil
+        let curLine = (cursor >= 0 && cursor < viewModel.lines.count) ? viewModel.lines[cursor] : nil
+        let nextLine = (cursor + 1 >= 0 && cursor + 1 < viewModel.lines.count) ? viewModel.lines[cursor + 1] : nil
+
+        return HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                if let prev = prevLine {
+                    HStack(spacing: 6) {
+                        Text(prev.timestampString)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary.opacity(0.75))
+                        Text(prev.text.isEmpty ? "—" : prev.text)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.textSecondary.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("STAMP [M]")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.red.opacity(0.85)))
+
+                    Text(curLine.map { $0.text.isEmpty ? "—" : $0.text } ?? "Done — press R to finish")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                }
+
+                if let nxt = nextLine {
+                    HStack(spacing: 6) {
+                        Text("NEXT")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary.opacity(0.55))
+                        Text(nxt.text.isEmpty ? "—" : nxt.text)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.textSecondary.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.stepRecordingBack()
+                } label: {
+                    Label("Redo (⌫)", systemImage: "arrow.uturn.backward")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(AeroButtonStyle())
+                .disabled(cursor <= 0)
+
+                Button {
+                    viewModel.recordLine()
+                } label: {
+                    Label("Stamp (M)", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(AeroRecordButtonStyle(recording: true))
+                .disabled(curLine == nil)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.red.opacity(0.08))
+        .background(.ultraThinMaterial.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.red.opacity(0.28), lineWidth: 1)
+        )
+    }
+
     // MARK: - Metadata Bar
 
     private var metadataBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if !viewModel.metadata.title.isEmpty {
-                    metaTag(icon: "music.note", label: viewModel.metadata.title)
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if !viewModel.metadata.title.isEmpty {
+                        metaTag(icon: "music.note", label: viewModel.metadata.title)
+                    }
+                    if !viewModel.metadata.artist.isEmpty {
+                        metaTag(icon: "person.fill", label: viewModel.metadata.artist)
+                    }
+                    if !viewModel.metadata.album.isEmpty {
+                        metaTag(icon: "square.stack", label: viewModel.metadata.album)
+                    }
+                    if !viewModel.metadata.author.isEmpty {
+                        metaTag(icon: "pencil", label: viewModel.metadata.author)
+                    }
+                    if !viewModel.metadata.length.isEmpty {
+                        metaTag(icon: "clock", label: viewModel.metadata.length)
+                    }
                 }
-                if !viewModel.metadata.artist.isEmpty {
-                    metaTag(icon: "person.fill", label: viewModel.metadata.artist)
-                }
-                if !viewModel.metadata.album.isEmpty {
-                    metaTag(icon: "square.stack", label: viewModel.metadata.album)
-                }
-                if !viewModel.metadata.author.isEmpty {
-                    metaTag(icon: "pencil", label: viewModel.metadata.author)
-                }
-                if !viewModel.metadata.length.isEmpty {
-                    metaTag(icon: "clock", label: viewModel.metadata.length)
-                }
+                .padding(.leading, 14)
+                .padding(.trailing, 4)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, CardStyle.padding)
-            .padding(.vertical, 8)
-        }
-        .background(theme.screenBackground.opacity(0.55))
-        .background(.ultraThinMaterial)
-        .aeroGloss(radius: 10, opacity: 0.10)
-        .overlay(alignment: .trailing) {
+
             Button {
                 withAnimation(.snappy) { showingMetaEditor.toggle() }
             } label: {
@@ -418,6 +667,14 @@ struct EnhancedLRCView: View {
             .padding(.trailing, 10)
             .help("Adjust metadata (title, artists, writer, album, duration)")
         }
+        .background(theme.screenBackground.opacity(0.55))
+        .background(.ultraThinMaterial)
+        .aeroGloss(radius: 12, opacity: 0.10)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(.white.opacity(0.13), lineWidth: 1)
+        )
     }
 
     private func metaTag(icon: String, label: String) -> some View {
@@ -437,7 +694,7 @@ struct EnhancedLRCView: View {
         .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
     }
 
-    // MARK: - Loading State
+    // MARK: - States
 
     private var loadingState: some View {
         VStack(spacing: 16) {
@@ -451,8 +708,6 @@ struct EnhancedLRCView: View {
             Spacer()
         }
     }
-
-    // MARK: - Empty State
 
     private var emptyState: some View {
         VStack(spacing: 16) {
@@ -475,7 +730,7 @@ struct EnhancedLRCView: View {
             Text("Clarc Editor")
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
                 .foregroundStyle(theme.textPrimary)
-            Text("Open an audio file to edit lyrics — or drop an .lrc\nanywhere to convert it into .clarc.")
+            Text("Open an audio file to time lyrics with sample-accurate Cella sync —\nor drop an .lrc anywhere to convert it into .clarc.")
                 .font(.system(size: 13))
                 .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -489,8 +744,6 @@ struct EnhancedLRCView: View {
             Spacer()
         }
     }
-
-    // MARK: - No Lyrics State
 
     private var noLyricsState: some View {
         VStack(spacing: 16) {
@@ -513,7 +766,7 @@ struct EnhancedLRCView: View {
             Text("No Lyrics Found")
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
                 .foregroundStyle(theme.textPrimary)
-            Text("No .clarc/.lrc file found for this track.\nTap 'Add Line' below to create lyrics from scratch.")
+            Text("No .clarc/.lrc file found for this track.\nPaste lines or tap 'Add Line' below, then press R + M to time.")
                 .font(.system(size: 13))
                 .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -523,15 +776,22 @@ struct EnhancedLRCView: View {
 
     // MARK: - Lines List
 
-    /// Row builder — split out of `linesList` so the big `LrcLineRow`
-    /// expression type-checks in reasonable time.
     private func editRow(_ index: Int, _ line: EditableLrcLine) -> some View {
         LrcLineRow(
             line: line,
             index: index,
-            isCurrent: index == viewModel.currentLineIndex,
+            isCurrent: !viewModel.isRecording && index == viewModel.currentLineIndex,
             isRecordingTarget: viewModel.isRecording && index == viewModel.recordingCursorIndex,
             vocalistNames: viewModel.vocalistNames,
+            onPlayFromHere: {
+                viewModel.playFromLine(at: index)
+            },
+            onStartRecordingHere: {
+                viewModel.startRecording(from: index)
+            },
+            onNudge: { delta in
+                viewModel.nudgeLineTime(at: index, delta: delta)
+            },
             onVocalistTap: { artistNumber, command, shift in
                 viewModel.setVocalist(
                     lineIndex: index,
@@ -554,7 +814,18 @@ struct EnhancedLRCView: View {
             onTextChange: { text in
                 viewModel.updateLineText(at: index, text: text)
             },
+            onEditingChange: { active in
+                if active {
+                    editingLineID = line.id
+                } else if editingLineID == line.id {
+                    editingLineID = nil
+                }
+            },
+            onFinishEditing: {
+                viewModel.finishEditingLine(at: index)
+            },
             onDelete: {
+                if editingLineID == line.id { editingLineID = nil }
                 viewModel.removeLine(at: index)
             }
         )
@@ -590,18 +861,21 @@ struct EnhancedLRCView: View {
                 RoundedRectangle(cornerRadius: 14)
                     .stroke(.white.opacity(0.13), lineWidth: 1)
             )
+            .onChange(of: viewModel.isRecording) { _, recording in
+                guard recording else { return }
+                let cursor = viewModel.recordingCursorIndex
+                guard cursor >= 0, cursor < viewModel.lines.count else { return }
+                scrollProgrammatically(proxy: proxy, to: viewModel.lines[cursor].id, duration: 0.22)
+            }
+            .onChange(of: viewModel.recordingCursorIndex) { _, newCursor in
+                guard viewModel.isRecording, newCursor >= 0, newCursor < viewModel.lines.count else { return }
+                scrollProgrammatically(proxy: proxy, to: viewModel.lines[newCursor].id, duration: 0.22)
+            }
             .onChange(of: viewModel.currentLineIndex) { _, newIndex in
-                // Don't yank the list while the user is scrolled away —
-                // follow resumes 8s after their last manual scroll.
-                guard Date().timeIntervalSince(lastListInteraction) > 8 else { return }
+                guard !viewModel.isRecording else { return }
+                guard Date().timeIntervalSince(lastListInteraction) > 6 else { return }
                 if newIndex >= 0, newIndex < viewModel.lines.count {
-                    programmaticScroll = true
-                    withAnimation(.easeInOut(duration: 0.3)) {
-                        proxy.scrollTo(viewModel.lines[newIndex].id, anchor: .center)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        programmaticScroll = false
-                    }
+                    scrollProgrammatically(proxy: proxy, to: viewModel.lines[newIndex].id, duration: 0.25)
                 }
             }
             .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y }) { _, _ in
@@ -612,15 +886,31 @@ struct EnhancedLRCView: View {
         }
     }
 
+    private func scrollProgrammatically(proxy: ScrollViewProxy, to id: UUID, duration: TimeInterval) {
+        scrollGen &+= 1
+        let gen = scrollGen
+        programmaticScroll = true
+        withAnimation(.easeInOut(duration: duration)) {
+            proxy.scrollTo(id, anchor: .center)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.1) {
+            if scrollGen == gen {
+                programmaticScroll = false
+            }
+        }
+    }
+
     // MARK: - Bottom Bar
 
     private var bottomBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 viewModel.addLine()
             } label: {
                 Label("Add Line", systemImage: "plus")
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle())
 
@@ -630,6 +920,8 @@ struct EnhancedLRCView: View {
             } label: {
                 Label("Paste Lines", systemImage: "doc.on.clipboard")
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle())
             .help("Paste many lines — each gets [00:00.00]")
@@ -637,8 +929,6 @@ struct EnhancedLRCView: View {
                 bulkPasteSheet
             }
 
-            // The [DUO] split marker as a drag handle: haul it onto any
-            // lyric row and the line splits about evenly (lead ▸ tail).
             HStack(spacing: 4) {
                 Image(systemName: "person.2.fill")
                     .font(.system(size: 10, weight: .semibold))
@@ -649,43 +939,61 @@ struct EnhancedLRCView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(Capsule().fill(theme.dotActive.opacity(0.14)))
-            .background(Capsule().fill(.ultraThinMaterial.opacity(0.4)))
             .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+            .fixedSize(horizontal: true, vertical: false)
             .draggable(EnhancedLRCViewModel.duoDragPayload)
-            .help("Drag onto a lyric line to split it into a [DUO] duo row — double-click a split line to move the marker")
+            .help("Drag onto a lyric line to split it into a [DUO] duo row")
 
             Button {
                 viewModel.previewFromTop()
             } label: {
                 Label("Preview", systemImage: "play.circle")
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle(prominent: true))
             .disabled(viewModel.currentTrackURL == nil || viewModel.lines.isEmpty)
-            .opacity(viewModel.currentTrackURL == nil || viewModel.lines.isEmpty ? 0.4 : 1.0)
-            .help("Spread untimed lines across the song and play from top")
+            .help("Play from top to verify live sync")
+
+            Button {
+                viewModel.sortLinesByTime()
+            } label: {
+                Label("Sort", systemImage: "arrow.up.arrow.down")
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(AeroButtonStyle())
+            .disabled(viewModel.lines.count < 2)
+            .help("Sort lyric rows by timestamp")
 
             Spacer()
 
             Text("\(viewModel.lineCount) lines")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
             Button {
                 viewModel.undo()
             } label: {
                 Label("Undo", systemImage: "arrow.uturn.backward")
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle())
             .disabled(!viewModel.canUndo)
-            .opacity(viewModel.canUndo ? 1.0 : 0.4)
 
             Button {
                 requestClarcGuide()
             } label: {
                 Label("How to Clarc?", systemImage: "questionmark.circle")
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(AeroButtonStyle())
         }
@@ -693,6 +1001,7 @@ struct EnhancedLRCView: View {
         .background(theme.screenBackground.opacity(0.55))
         .background(.ultraThinMaterial)
         .aeroGloss(radius: 14, opacity: 0.12)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
                 .stroke(.white.opacity(0.13), lineWidth: 1)
@@ -720,15 +1029,13 @@ struct EnhancedLRCView: View {
                         .foregroundStyle(theme.textSecondary)
                 }
                 Spacer()
-                // Listen while pasting — audio keeps rolling behind the sheet.
                 Button {
                     viewModel.togglePlayback()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 14))
-                        Text(formatTime(viewModel.currentTime))
-                            .font(.system(size: 11, design: .monospaced))
+                        ClarcCompactClockText(clock: viewModel.clock)
                     }
                     .foregroundStyle(theme.dotActive)
                     .padding(.horizontal, 12)
@@ -739,29 +1046,17 @@ struct EnhancedLRCView: View {
                 .buttonStyle(.plain)
                 .disabled(viewModel.currentTrackURL == nil)
                 .opacity(viewModel.currentTrackURL == nil ? 0.4 : 1.0)
-                .help(viewModel.currentTrackURL == nil ? "Open audio first" : "Preview audio while pasting")
             }
-            // Scrub while pasting — jump the song without leaving the sheet.
-            HStack(spacing: 8) {
-                Text(formatTime(viewModel.currentTime))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(width: 34, alignment: .trailing)
-                Slider(
-                    value: Binding(
-                        get: { viewModel.currentTime },
-                        set: { viewModel.seek(to: $0) }
-                    ),
-                    in: 0...max(audioDuration, 1)
-                )
-                .disabled(viewModel.currentTrackURL == nil)
-                Text(formatTime(audioDuration))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(width: 34, alignment: .leading)
-            }
+            ClarcScrubBar(
+                clock: viewModel.clock,
+                duration: viewModel.duration,
+                disabled: viewModel.currentTrackURL == nil,
+                compact: true,
+                onSeek: { viewModel.seek(to: $0) }
+            )
             TextEditor(text: $bulkText)
                 .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(theme.textPrimary)
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 10).fill(theme.textSecondary.opacity(0.08)))
@@ -786,14 +1081,28 @@ struct EnhancedLRCView: View {
         }
         .padding(20)
         .frame(width: 520, height: 440)
+        .background(theme.screenBackground.opacity(0.85))
+        .background(.ultraThinMaterial)
+        .aeroGloss(radius: 18, opacity: 0.10)
     }
 
     // MARK: - Helpers
 
-    private var audioDuration: TimeInterval {
-        guard let url = viewModel.currentTrackURL else { return 0 }
-        let asset = AVURLAsset(url: url)
-        return CMTimeGetSeconds(asset.duration)
+    /// Currently playing or paused song in the Cella tab, if any.
+    private var currentCellaSongURL: URL? {
+        guard let player = cellaPlayer, let track = player.mixQueue?.currentTrack else { return nil }
+        // Only when actually playing or paused (not idle / not a fresh load).
+        guard player.playerState == .playing || player.playerState == .paused || player.playerState == .autoMix else { return nil }
+        return track.url
+    }
+
+    /// Loads the Cella tab's currently playing / paused song into the lyric studio.
+    private func addCurrentCellaSong() {
+        guard let url = currentCellaSongURL else { return }
+        Task {
+            await viewModel.loadAudio(from: url)
+            hasAudio = viewModel.currentTrackURL != nil
+        }
     }
 
     private func openFilePicker() {
@@ -803,10 +1112,7 @@ struct EnhancedLRCView: View {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.mp3, .wav, .aiff]
             + ["flac", "m4a", "caf", "ogg", "aac", "lrc", "clarc"].compactMap { UTType(filenameExtension: $0) }
-        // .cluster/.cella are app-owned packages — descend like folders so the
-        // library contents (audio + lrc/) stay reachable.
         panel.treatsFilePackagesAsDirectories = true
-        // Start inside the defined cluster library when one exists.
         if let libPath = UserDefaults.standard.string(forKey: "clusterLibraryPath"),
            FileManager.default.fileExists(atPath: libPath) {
             panel.directoryURL = URL(fileURLWithPath: libPath)
@@ -823,7 +1129,6 @@ struct EnhancedLRCView: View {
                 isLoading = false
             }
         } else {
-            // Bare lyric pick without a matching audio file.
             if picked.pathExtension.lowercased() == "clarc" {
                 viewModel.adoptClarcFile(picked)
             } else if picked.pathExtension.lowercased() == "lrc" {
@@ -832,33 +1137,147 @@ struct EnhancedLRCView: View {
         }
     }
 
-    /// Maps a picked .lrc/.clarc to its sibling audio file (same dir,
-    /// same basename). Audio picks pass through unchanged.
     private func resolveAudioURL(from url: URL) -> URL? {
         let ext = url.pathExtension.lowercased()
         guard ext == "lrc" || ext == "clarc" else { return url }
         let dir = url.deletingLastPathComponent()
         let base = url.deletingPathExtension().lastPathComponent
         let audioExts = ["mp3", "wav", "m4a", "flac", "aac", "caf", "ogg", "aif"]
-        let contents = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-        return contents.first {
-            $0.deletingPathExtension().lastPathComponent == base
-                && audioExts.contains($0.pathExtension.lowercased())
+        for searchDir in [dir, dir.deletingLastPathComponent()] {
+            let contents = (try? FileManager.default.contentsOfDirectory(at: searchDir, includingPropertiesForKeys: nil)) ?? []
+            if let found = contents.first(where: {
+                $0.deletingPathExtension().lastPathComponent == base
+                    && audioExts.contains($0.pathExtension.lowercased())
+            }) {
+                return found
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Isolated High-Frequency Clock Subviews (Zero Full-List Redraws)
+
+private struct ClarcPreciseClockText: View {
+    @ObservedObject var clock: ClarcPlaybackClock
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let totalCs = Int((max(0, clock.currentTime) * 100.0).rounded())
+        let m = totalCs / 6000
+        let s = (totalCs / 100) % 60
+        let cs = totalCs % 100
+        Text(String(format: "%02d:%02d.%02d", m, s, cs))
+            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+            .foregroundStyle(theme.textPrimary)
+            .monospacedDigit()
+    }
+}
+
+private struct ClarcCompactClockText: View {
+    @ObservedObject var clock: ClarcPlaybackClock
+
+    var body: some View {
+        let safe = max(0, clock.currentTime)
+        Text(String(format: "%d:%02d", Int(safe) / 60, Int(safe) % 60))
+            .font(.system(size: 11, design: .monospaced))
+            .monospacedDigit()
+    }
+}
+
+/// Scrub bar observing only `ClarcPlaybackClock`. Previews thumb locally while
+/// dragging and commits a single clean `onSeek` on release (or click) so
+/// `AVAudioPlayerNode` is never stopped/restarted 60×/sec during scrub.
+private struct ClarcScrubBar: View {
+    @ObservedObject var clock: ClarcPlaybackClock
+    let duration: TimeInterval
+    let disabled: Bool
+    let compact: Bool
+    let onSeek: (TimeInterval) -> Void
+
+    @Environment(\.theme) private var theme
+    @State private var dragPosition: TimeInterval?
+
+    private var displayedTime: TimeInterval {
+        min(dragPosition ?? clock.currentTime, max(duration, 1))
+    }
+
+    var body: some View {
+        HStack(spacing: compact ? 8 : 10) {
+            Text(formatClock(displayedTime))
+                .font(.system(size: compact ? 10 : 11, design: .monospaced))
+                .foregroundStyle(theme.textSecondary)
+                .monospacedDigit()
+                .frame(width: compact ? 34 : 38, alignment: .trailing)
+
+            Slider(
+                value: Binding(
+                    get: { displayedTime },
+                    set: { newVal in
+                        dragPosition = newVal
+                    }
+                ),
+                in: 0...max(duration, 1),
+                onEditingChanged: { editing in
+                    if !editing, let target = dragPosition {
+                        dragPosition = nil
+                        onSeek(target)
+                    }
+                }
+            )
+            .tint(theme.dotActive)
+            .disabled(disabled)
+
+            Text(formatClock(duration))
+                .font(.system(size: compact ? 10 : 11, design: .monospaced))
+                .foregroundStyle(theme.textSecondary)
+                .monospacedDigit()
+                .frame(width: compact ? 34 : 38, alignment: .leading)
         }
     }
 
-    private func formatTime(_ time: TimeInterval) -> String {
-        let minutes = Int(time) / 60
-        let seconds = Int(time) % 60
-        return String(format: "%d:%02d", minutes, seconds)
+    private func formatClock(_ t: TimeInterval) -> String {
+        let safe = max(0, t)
+        return String(format: "%d:%02d", Int(safe) / 60, Int(safe) % 60)
+    }
+}
+
+// MARK: - Recording Pulse Dot
+
+private struct RecordingPulseDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
+
+    var body: some View {
+        Circle()
+            .fill(Color.red)
+            .frame(width: 6, height: 6)
+            .overlay(
+                Circle()
+                    .fill(Color.red.opacity(0.55))
+                    .frame(width: 6, height: 6)
+                    .scaleEffect(pulsing ? 2.2 : 1.0)
+                    .opacity(pulsing ? 0 : 0.75)
+            )
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeOut(duration: 1.0).repeatForever(autoreverses: false)) {
+                    pulsing = true
+                }
+            }
+            .onDisappear {
+                pulsing = false
+            }
     }
 }
 
 // MARK: - Conversion Confirm Sheet
 
-/// Shown for a dropped .lrc: the header extracted from the source is
-/// presented as editable fields. Confirming writes the .clarc sibling and
-/// trashes the source; nothing is written while this sheet is open.
+private struct ClarcArtistEntry: Identifiable {
+    let id = UUID()
+    var name: String
+}
+
 private struct ClarcConversionSheet: View {
     let pending: EnhancedLRCViewModel.PendingClarcConversion
     let onConfirm: (_ title: String, _ artists: [String], _ writer: String, _ album: String, _ duration: String) -> Void
@@ -866,14 +1285,13 @@ private struct ClarcConversionSheet: View {
 
     @Environment(\.theme) private var theme
     @State private var title = ""
-    @State private var artists: [String] = []
+    @State private var artists: [ClarcArtistEntry] = []
     @State private var writer = ""
     @State private var album = ""
     @State private var duration = ""
 
     var body: some View {
         VStack(spacing: 14) {
-            // Header
             VStack(spacing: 4) {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.triangle.2.circlepath.doc")
@@ -890,15 +1308,14 @@ private struct ClarcConversionSheet: View {
                     .truncationMode(.middle)
             }
 
-            // Fields
             VStack(spacing: 10) {
-                field(label: "TITLE", text: $title, placeholder: "Song title")
+                clarcField("TITLE", text: $title, placeholder: "Song title", theme: theme)
                 HStack(spacing: 10) {
-                    field(label: "WRITER", text: $writer, placeholder: "Songwriter")
-                    field(label: "ALBUM", text: $album, placeholder: "Album")
-                    field(label: "DURATION", text: $duration, placeholder: "mm:ss")
+                    clarcField("WRITER", text: $writer, placeholder: "Songwriter", theme: theme)
+                    clarcField("ALBUM", text: $album, placeholder: "Album", theme: theme)
+                    clarcField("DURATION", text: $duration, placeholder: "mm:ss", theme: theme)
                 }
-                artistsBlock
+                clarcArtistRows(artists: $artists, theme: theme)
             }
             .padding(.horizontal, 2)
 
@@ -918,7 +1335,7 @@ private struct ClarcConversionSheet: View {
                 .buttonStyle(AeroButtonStyle())
 
                 Button {
-                    onConfirm(title, artists, writer, album, duration)
+                    onConfirm(title, artists.map(\.name), writer, album, duration)
                 } label: {
                     Label("Convert", systemImage: "checkmark.circle")
                         .frame(maxWidth: .infinity)
@@ -927,32 +1344,31 @@ private struct ClarcConversionSheet: View {
             }
         }
         .padding(18)
+        .frame(width: 480)
         .background(theme.screenBackground.opacity(0.92))
         .background(.ultraThinMaterial)
         .aeroGloss(radius: 18, opacity: 0.12)
         .onAppear {
             title = pending.title
-            artists = pending.artists.isEmpty ? [""] : pending.artists
+            let sourceArtists = pending.artists.isEmpty ? [""] : pending.artists
+            artists = sourceArtists.map { ClarcArtistEntry(name: $0) }
             writer = pending.writer
             album = pending.album
             duration = pending.duration
+        }
+        .onChange(of: pending.duration) { _, newVal in
+            if duration.isEmpty && !newVal.isEmpty {
+                duration = newVal
+            }
         }
     }
 
     private var base: String {
         pending.sourceURL.deletingPathExtension().lastPathComponent
     }
-
-    private func field(label: String, text: Binding<String>, placeholder: String) -> some View {
-        clarcField(label, text: text, placeholder: placeholder, theme: theme)
-    }
-
-    private var artistsBlock: some View {
-        clarcArtistRows(artists: $artists, theme: theme)
-    }
 }
 
-// MARK: - Clarc Field Builders (shared: convert sheet + meta edit panel)
+// MARK: - Shared Field Builders
 
 private func clarcField(
     _ label: String,
@@ -977,23 +1393,17 @@ private func clarcField(
     }
 }
 
-private func clarcArtistRows(artists: Binding<[String]>, theme: Theme) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-        HStack(spacing: 6) {
-            Text("ARTISTS")
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(theme.textSecondary.opacity(0.8))
-            Text("(one per artist.N row)")
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(theme.textSecondary.opacity(0.5))
-        }
-        ForEach(artists.wrappedValue.indices, id: \.self) { index in
+private func clarcArtistRows(artists: Binding<[ClarcArtistEntry]>, theme: Theme) -> some View {
+    let positions = Dictionary(uniqueKeysWithValues: artists.wrappedValue.enumerated().map { ($1.id, $0 + 1) })
+    let listContent = VStack(alignment: .leading, spacing: 6) {
+        ForEach(artists) { $entry in
+            let rowNumber = positions[entry.id] ?? 1
             HStack(spacing: 8) {
-                Text("artist.\(index + 1)")
+                Text("artist.\(rowNumber)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(theme.dotActive)
                     .frame(width: 56, alignment: .trailing)
-                TextField("Artist \(index + 1)", text: artists[index])
+                TextField("Artist \(rowNumber)", text: $entry.name)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13, design: .rounded))
                     .foregroundStyle(theme.textPrimary)
@@ -1004,8 +1414,14 @@ private func clarcArtistRows(artists: Binding<[String]>, theme: Theme) -> some V
                     .clipShape(Capsule())
                     .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
                 Button {
-                    guard artists.wrappedValue.count > 1 else { artists.wrappedValue[0] = ""; return }
-                    artists.wrappedValue.remove(at: index)
+                    let targetID = entry.id
+                    if artists.wrappedValue.count <= 1 {
+                        if !artists.wrappedValue.isEmpty {
+                            artists.wrappedValue[0].name = ""
+                        }
+                        return
+                    }
+                    artists.wrappedValue.removeAll { $0.id == targetID }
                 } label: {
                     Image(systemName: "minus.circle")
                         .font(.system(size: 13))
@@ -1015,8 +1431,27 @@ private func clarcArtistRows(artists: Binding<[String]>, theme: Theme) -> some V
                 .help("Remove artist")
             }
         }
+    }
+
+    return VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 6) {
+            Text("ARTISTS")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(theme.textSecondary.opacity(0.8))
+            Text("(one per artist.N row)")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(theme.textSecondary.opacity(0.5))
+        }
+        if artists.wrappedValue.count > 3 {
+            ScrollView {
+                listContent
+            }
+            .frame(maxHeight: 132)
+        } else {
+            listContent
+        }
         Button {
-            artists.wrappedValue.append("")
+            artists.wrappedValue.append(ClarcArtistEntry(name: ""))
         } label: {
             Label("Add artist", systemImage: "plus.circle")
                 .font(.system(size: 11, weight: .medium))
@@ -1029,8 +1464,6 @@ private func clarcArtistRows(artists: Binding<[String]>, theme: Theme) -> some V
 
 // MARK: - Metadata Adjustment Panel
 
-/// Inline edit panel shown under the meta bar (pencil toggle). Confirming
-/// updates the editor header (undoable); the .clarc file persists on Save.
 private struct ClarcMetaEditPanel: View {
     let baseName: String
     let initialTitle: String
@@ -1043,7 +1476,7 @@ private struct ClarcMetaEditPanel: View {
 
     @Environment(\.theme) private var theme
     @State private var title = ""
-    @State private var artists: [String] = []
+    @State private var artists: [ClarcArtistEntry] = []
     @State private var writer = ""
     @State private var album = ""
     @State private var duration = ""
@@ -1058,9 +1491,12 @@ private struct ClarcMetaEditPanel: View {
                     Text("Adjust Metadata")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundStyle(theme.textPrimary)
+                        .fixedSize()
                     Text("\(baseName).clarc")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(theme.textSecondary.opacity(0.7))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 clarcField("TITLE", text: $title, placeholder: "Song title", theme: theme)
                 clarcArtistRows(artists: $artists, theme: theme)
@@ -1081,7 +1517,7 @@ private struct ClarcMetaEditPanel: View {
                     .buttonStyle(AeroButtonStyle())
 
                     Button {
-                        onApply(title, artists, writer, album, duration)
+                        onApply(title, artists.map(\.name), writer, album, duration)
                     } label: {
                         Label("Apply", systemImage: "checkmark")
                             .frame(maxWidth: .infinity)
@@ -1100,9 +1536,15 @@ private struct ClarcMetaEditPanel: View {
         .background(theme.screenBackground.opacity(0.55))
         .background(.ultraThinMaterial)
         .aeroGloss(radius: 12, opacity: 0.10)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(.white.opacity(0.13), lineWidth: 1)
+        )
         .onAppear {
             title = initialTitle
-            artists = initialArtists.isEmpty ? [""] : initialArtists
+            let sourceArtists = initialArtists.isEmpty ? [""] : initialArtists
+            artists = sourceArtists.map { ClarcArtistEntry(name: $0) }
             writer = initialWriter
             album = initialAlbum
             duration = initialDuration
@@ -1117,24 +1559,76 @@ struct LrcLineRow: View {
     let index: Int
     let isCurrent: Bool
     let isRecordingTarget: Bool
-    /// Artist names in v-index order — chips render only for lyric rows
-    /// when the song has 2+ artists (CLARC [vN] attribution).
     let vocalistNames: [String]
+    let onPlayFromHere: () -> Void
+    let onStartRecordingHere: () -> Void
+    let onNudge: (TimeInterval) -> Void
     let onVocalistTap: (Int, Bool, Bool) -> Void
     let onHarmonyToggle: (Bool) -> Void
     let onTimestampTap: () -> Void
     let onDuplicate: () -> Void
-    /// Dragging the bottom-bar `[DUO]` handle onto this row splits it.
     let onDuoDrop: () -> Void
     let onTextChange: (String) -> Void
+    let onEditingChange: (Bool) -> Void
+    let onFinishEditing: () -> Void
     let onDelete: () -> Void
 
     @Environment(\.theme) private var theme
     @State private var editText: String = ""
     @State private var isEditing = false
-    /// Highlight while a dragged `[DUO]` handle hovers over the row.
+    @State private var isHovering = false
+    @State private var lastTapTime: CFTimeInterval = 0
     @State private var duoTargeted = false
+    @State private var didCancelEdit = false
+    @State private var hoveringCancelButton = false
     @FocusState private var fieldFocused: Bool
+
+    private func beginEditing() {
+        editText = line.rawEditText
+        didCancelEdit = false
+        hoveringCancelButton = false
+        isEditing = true
+        onEditingChange(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+            if isEditing {
+                fieldFocused = true
+            }
+        }
+    }
+
+    private func commitEditing() {
+        guard isEditing else { return }
+        let trimmed = editText
+        isEditing = false
+        fieldFocused = false
+        onEditingChange(false)
+        if !didCancelEdit && trimmed != line.rawEditText {
+            onTextChange(trimmed)
+        } else {
+            onFinishEditing()
+        }
+        didCancelEdit = false
+    }
+
+    private func cancelEditing() {
+        didCancelEdit = true
+        isEditing = false
+        fieldFocused = false
+        hoveringCancelButton = false
+        onEditingChange(false)
+        onFinishEditing()
+    }
+
+    private func handleRowTextClick() {
+        let now = CACurrentMediaTime()
+        let isSystemDouble = (NSApp.currentEvent?.clickCount ?? 1) >= 2
+        if isSystemDouble || (now - lastTapTime) <= 0.42 {
+            lastTapTime = 0
+            beginEditing()
+        } else {
+            lastTapTime = now
+        }
+    }
 
     private var timestampForeground: Color {
         if isRecordingTarget || isCurrent { return .white }
@@ -1142,45 +1636,28 @@ struct LrcLineRow: View {
     }
 
     private var timestampFill: Color {
-        if isRecordingTarget { return Color.red.opacity(0.55) }
-        if isCurrent { return theme.dotActive.opacity(0.35) }
+        if isRecordingTarget { return Color.red.opacity(0.65) }
+        if isCurrent { return theme.dotActive.opacity(0.38) }
         return theme.textSecondary.opacity(0.1)
     }
 
     private var timestampShadow: Color {
-        if isRecordingTarget { return Color.red.opacity(0.4) }
+        if isRecordingTarget { return Color.red.opacity(0.45) }
         if isCurrent { return theme.dotActive.opacity(0.35) }
         return .clear
     }
 
     private var timestampLabel: some View {
         Text(line.timestampString)
-            .font(.system(size: 12, weight: isCurrent ? .medium : .regular, design: .monospaced))
+            .font(.system(size: 12, weight: isCurrent || isRecordingTarget ? .semibold : .regular, design: .monospaced))
             .foregroundStyle(timestampForeground)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Capsule().fill(timestampFill))
-            .background(Capsule().fill(.ultraThinMaterial.opacity(0.4)))
-            .overlay(timestampGloss)
             .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
             .shadow(color: timestampShadow, radius: 4)
     }
 
-    private var timestampGloss: some View {
-        Capsule()
-            .fill(
-                LinearGradient(
-                    colors: [.white.opacity(0.25), .white.opacity(0.02)],
-                    startPoint: .top,
-                    endPoint: .center
-                )
-            )
-            .allowsHitTesting(false)
-    }
-
-    /// Non-editing label. Duo rows reveal their split in place —
-    /// `lead ▸ tail` — with the arrow marking where the row halves on the
-    /// Cella screen. Plain rows read as their joined text.
     private var lineText: Text {
         if line.text.isEmpty {
             return Text("—").foregroundStyle(theme.textSecondary.opacity(0.5))
@@ -1204,8 +1681,6 @@ struct LrcLineRow: View {
         return result
     }
 
-    /// Static [DUO] badge — mirrors the [har] badge styling but in the
-    /// accent shade, signalling the row is split into lead ▸ tail.
     private var duoBadge: some View {
         Text("DUO")
             .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -1213,17 +1688,10 @@ struct LrcLineRow: View {
             .padding(.horizontal, 5)
             .padding(.vertical, 3)
             .background(Capsule().fill(theme.dotActive.opacity(0.14)))
-            .background(Capsule().fill(.ultraThinMaterial.opacity(0.4)))
             .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
-            .help("DUO split — lead ▸ tail. Double-click the line to move or remove the split; drag the DUO handle from the bottom bar onto another line.")
+            .help("DUO split — lead ▸ tail")
     }
 
-    /// One v-chip: marked = filled accent; hover shows the artist name.
-    /// Modifier-aware: plain tap = single mark, ⌘tap = toggle in the set,
-    /// ⇧tap = range paint. Modifier routes go through explicit
-    /// `TapGesture().modifiers(...)` gestures — an unmodified
-    /// `.onTapGesture` can't be trusted to see ⌘/⇧ at action time on
-    /// macOS List rows, which is why multi-marking used to fail.
     private func vocalistChip(_ artistNumber: Int, artistName: String) -> some View {
         let marked = line.vocalists.contains(artistNumber)
         return Text("v\(artistNumber)")
@@ -1232,13 +1700,11 @@ struct LrcLineRow: View {
             .padding(.horizontal, 5)
             .padding(.vertical, 3)
             .background(Capsule().fill(marked ? theme.dotActive : theme.textSecondary.opacity(0.08)))
-            .background(Capsule().fill(.ultraThinMaterial.opacity(0.4)))
             .overlay(Capsule().strokeBorder(.white.opacity(marked ? 0.3 : 0.14), lineWidth: 1))
             .contentShape(Rectangle())
             .onTapGesture { chipPlainTapped(artistNumber) }
             .simultaneousGesture(
                 TapGesture().modifiers(.command).onEnded {
-                    // ⌘⇧ together: let the shift-range route win.
                     guard !(NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) else { return }
                     onVocalistTap(artistNumber, true, false)
                 }
@@ -1251,9 +1717,6 @@ struct LrcLineRow: View {
             .help("\(artistName) [v\(artistNumber)] — click: single · ⌘click: multi · ⇧click: range")
     }
 
-    /// Plain-tap route. Bails out when ⌘/⇧ are held — SwiftUI fires the
-    /// unmodified gesture alongside the modifier-aware ones above, so this
-    /// keeps every click resolved to exactly one marking action.
     private func chipPlainTapped(_ artistNumber: Int) {
         let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.ModifierFlags()
         guard flags.intersection([.command, .shift]).isEmpty else { return }
@@ -1268,15 +1731,25 @@ struct LrcLineRow: View {
                 .frame(width: 24, alignment: .trailing)
 
             Button {
+                onPlayFromHere()
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(theme.textSecondary.opacity(0.75))
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(theme.textSecondary.opacity(0.09)))
+            }
+            .buttonStyle(.plain)
+            .help("Play audio from this timestamp")
+
+            Button {
                 onTimestampTap()
             } label: {
                 timestampLabel
             }
             .buttonStyle(.plain)
+            .help("Click to stamp current live audio time onto this line")
 
-            // Vocalist chips (lyric rows, 2+ artist songs): plain tap marks
-            // that singer, ⌘+tap toggles a duo/trio [v1&v2…] mark. Harmony
-            // [har] rows show a static har badge instead (no chips).
             if !line.isHarmony, vocalistNames.count >= 2 {
                 HStack(spacing: 3) {
                     ForEach(Array(vocalistNames.enumerated()), id: \.offset) { vIndex, name in
@@ -1291,10 +1764,9 @@ struct LrcLineRow: View {
                     .foregroundStyle(theme.textSecondary)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(theme.textSecondary.opacity(0.08)))
-                    .background(Capsule().fill(.ultraThinMaterial.opacity(0.4)))
+                    .background(Capsule().fill(theme.textSecondary.opacity(0.10)))
                     .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-                    .help("Harmony backing part — right-click the row to convert to lyric")
+                    .help("Harmony backing part — right-click to convert to lyric")
             }
 
             if line.isDuo {
@@ -1302,42 +1774,102 @@ struct LrcLineRow: View {
             }
 
             if isEditing {
-                TextField("Lyrics", text: $editText)
-                    .font(.system(size: 14))
-                    .focused($fieldFocused)
-                    .onSubmit {
-                        onTextChange(editText)
-                        isEditing = false
-                    }
-                    .onExitCommand {
-                        isEditing = false
-                    }
-                    .onChange(of: isEditing) { _, editing in
-                        // Grab focus on open so the first keystroke types
-                        // instead of hitting the R/M recorder shortcuts.
-                        if editing {
-                            DispatchQueue.main.async { fieldFocused = true }
+                HStack(spacing: 6) {
+                    TextField("Enter lyrics… (use [DUO] to split)", text: $editText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .foregroundStyle(theme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(theme.screenBackground.opacity(0.75))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .strokeBorder(theme.dotActive.opacity(0.65), lineWidth: 1.2)
+                        )
+                        .focused($fieldFocused)
+                        .onSubmit {
+                            commitEditing()
                         }
+                        .onExitCommand {
+                            cancelEditing()
+                        }
+                        .onChange(of: fieldFocused) { wasFocused, nowFocused in
+                            if wasFocused && !nowFocused && isEditing {
+                                DispatchQueue.main.async {
+                                    if isEditing && !didCancelEdit && !fieldFocused && !hoveringCancelButton {
+                                        commitEditing()
+                                    }
+                                }
+                            }
+                        }
+
+                    Button {
+                        commitEditing()
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(theme.dotActive))
                     }
+                    .buttonStyle(.plain)
+                    .help("Save line (Return)")
+
+                    Button {
+                        cancelEditing()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(theme.textSecondary.opacity(0.15)))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveringCancelButton = $0 }
+                    .help("Cancel edit (Esc)")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                lineText
-                    .font(.system(size: 14))
-                    .lineLimit(1)
-                    .onTapGesture(count: 2) {
-                        // Duo rows open in their raw `lead [DUO] tail`
-                        // form so the marker is right there in the field.
-                        editText = line.rawEditText
-                        isEditing = true
-                    }
+                // Full-width hit target via plain Button so macOS List(.onMove)
+                // never swallows clicks; double-clicking anywhere along the row
+                // opens inline editing immediately.
+                Button {
+                    handleRowTextClick()
+                } label: {
+                    lineText
+                        .font(.system(size: 14))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Double-click anywhere on the text to edit")
             }
 
-            Spacer()
+            if !isEditing {
+                if isCurrent || isRecordingTarget {
+                    Circle()
+                        .fill(isRecordingTarget ? Color.red : theme.dotActive)
+                        .frame(width: 6, height: 6)
+                        .transition(.scale.combined(with: .opacity))
+                }
 
-            if isCurrent {
-                Circle()
-                    .fill(theme.dotActive)
-                    .frame(width: 6, height: 6)
-                    .transition(.scale.combined(with: .opacity))
+                Button {
+                    beginEditing()
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(isHovering ? 0.9 : 0.45))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(theme.textSecondary.opacity(isHovering ? 0.16 : 0.07)))
+                        .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("Edit lyric text")
             }
 
             Button {
@@ -1354,19 +1886,27 @@ struct LrcLineRow: View {
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 8)
+        .animation(.snappy, value: isCurrent || isRecordingTarget)
+        .onHover { isHovering = $0 }
+        .onAppear {
+            if line.isEditing && !isEditing {
+                beginEditing()
+            }
+        }
+        .onDisappear {
+            if isEditing {
+                onEditingChange(false)
+            }
+        }
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(
                     isRecordingTarget
-                        ? Color.red.opacity(0.10)
+                        ? Color.red.opacity(0.14)
                         : isCurrent
-                            ? theme.dotActive.opacity(0.10)
+                            ? theme.dotActive.opacity(0.14)
                             : theme.textSecondary.opacity(0.04)
                 )
-        )
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(.ultraThinMaterial.opacity(isCurrent || isRecordingTarget ? 0.5 : 0.0))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10)
@@ -1374,15 +1914,13 @@ struct LrcLineRow: View {
                     duoTargeted
                         ? theme.dotActive.opacity(0.55)
                         : isRecordingTarget
-                            ? Color.red.opacity(0.35)
+                            ? Color.red.opacity(0.45)
                             : isCurrent
-                                ? theme.dotActive.opacity(0.3)
+                                ? theme.dotActive.opacity(0.32)
                                 : .white.opacity(0.08),
                     lineWidth: 1
                 )
         )
-        // Catch the [DUO] handle dragged from the bottom bar — hovering
-        // lights the row's border, dropping splits the line.
         .dropDestination(for: String.self) { payload, _ in
             guard payload.contains(EnhancedLRCViewModel.duoDragPayload) else { return false }
             onDuoDrop()
@@ -1390,6 +1928,34 @@ struct LrcLineRow: View {
         } isTargeted: { duoTargeted = $0 }
         .listRowBackground(Color.clear)
         .contextMenu {
+            Button {
+                beginEditing()
+            } label: {
+                Label("Edit Lyrics", systemImage: "pencil")
+            }
+            Divider()
+            Button {
+                onStartRecordingHere()
+            } label: {
+                Label("Start Recording From Here", systemImage: "record.circle")
+            }
+            Button {
+                onPlayFromHere()
+            } label: {
+                Label("Play From Here", systemImage: "play.fill")
+            }
+            Divider()
+            Button {
+                onNudge(-0.05)
+            } label: {
+                Label("Nudge Earlier (-50ms)", systemImage: "gobackward")
+            }
+            Button {
+                onNudge(0.05)
+            } label: {
+                Label("Nudge Later (+50ms)", systemImage: "goforward")
+            }
+            Divider()
             Button {
                 onHarmonyToggle(!line.isHarmony)
             } label: {
@@ -1399,8 +1965,6 @@ struct LrcLineRow: View {
             }
             if line.isDuo {
                 Button {
-                    // Submitting the joined text carries no marker —
-                    // `apply(text:)` folds the row back to a plain line.
                     onTextChange(line.text)
                 } label: {
                     Label("Remove [DUO] Split", systemImage: "arrow.merge")
@@ -1419,7 +1983,6 @@ struct LrcLineRow: View {
                 Label("Delete Line", systemImage: "trash")
             }
         }
-        .animation(.snappy, value: isCurrent)
     }
 }
 

@@ -107,6 +107,29 @@ enum AnalysisCache {
         return (cached.count, audioFiles.count)
     }
 
+    /// Removes all on-device analysis cache for a pack: every `Cache/` directory
+    /// (and any stray `.cellax` files) under `packURL`, including per-album caches
+    /// and pack-level cache. Re-analysis regenerates cache on next scan.
+    static func clearCache(forPack packURL: URL) {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: packURL, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+        var cacheDirs: [URL] = []
+        var cellaxFiles: [URL] = []
+        for case let url as URL in enumerator {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                if url.lastPathComponent.lowercased() == "cache" {
+                    cacheDirs.append(url)
+                    enumerator.skipDescendants()
+                }
+            } else if url.pathExtension.lowercased() == "cellax" {
+                cellaxFiles.append(url)
+            }
+        }
+        for dir in cacheDirs { try? fm.removeItem(at: dir) }
+        for file in cellaxFiles { try? fm.removeItem(at: file) }
+    }
+
     /// Recursively counts cached/total tracks across all album subfolders in a .cella pack.
     static func countsInPack(_ packURL: URL) -> (cached: Int, total: Int) {
         let fm = FileManager.default

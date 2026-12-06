@@ -7,8 +7,8 @@ struct QueueView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draggedIndex: Int?
     @State private var dropTargetIndex: Int?
-    @State private var tappedIndex: Int?
-    @State private var hoveredIndex: Int?
+    @State private var tappedTrackID: TrackAsset.ID?
+    @State private var hoveredTrackID: TrackAsset.ID?
 
     private let rowHPadding: CGFloat = 10
     private let listHPadding: CGFloat = 10
@@ -22,11 +22,14 @@ struct QueueView: View {
             Divider().background(theme.textSecondary.opacity(0.15))
             content
         }
-        .background(theme.screenBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(theme.textSecondary.opacity(0.1), lineWidth: 1)
-        )
+        .aeroCard(radius: 12, wash: 0.08, tint: 0.35)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onDisappear {
+            draggedIndex = nil
+            dropTargetIndex = nil
+            hoveredTrackID = nil
+            tappedTrackID = nil
+        }
     }
 
     // MARK: - Header
@@ -55,36 +58,43 @@ struct QueueView: View {
         if let queue = viewModel.mixQueue {
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    // Indices instead of Array(enumerated()): avoids an O(N)
-                    // tuple-array copy on every body evaluation for big queues.
-                    ForEach(queue.tracks.indices, id: \.self) { index in
-                        let track = queue.tracks[index]
-                        trackRow(track: track, index: index, isPlaying: index == queue.currentIndex, isHovered: hoveredIndex == index)
-                            .onHover { hoveredIndex = $0 ? index : nil }
+                    ForEach(Array(queue.tracks.enumerated()), id: \.element.id) { index, track in
+                        let isCurrent = index == queue.currentIndex
+                        let isHovered = hoveredTrackID == track.id
+                        trackRow(track: track, index: index, isPlaying: isCurrent, isHovered: isHovered)
+                            .onHover { hovering in
+                                if hovering {
+                                    hoveredTrackID = track.id
+                                } else if hoveredTrackID == track.id {
+                                    hoveredTrackID = nil
+                                }
+                            }
                             .opacity(draggedIndex == index ? 0.4 : 1)
                             .scaleEffect(draggedIndex == index ? 0.95 : 1)
                             .offset(x: draggedIndex == index ? 8 : 0)
                             .onDrag {
                                 draggedIndex = index
-                                // File URL for drops outside the queue (cluster packs, Finder).
-                                // Internal reorder still uses draggedIndex state.
+                                // File URL for drops outside the queue (cluster packs, Finder)
+                                // and matched by .onDrop(of: [.fileURL]) for internal reorder.
                                 return NSItemProvider(item: track.url as NSURL, typeIdentifier: UTType.fileURL.identifier)
                             }
-                            .onDrop(of: [.text], delegate: TrackDropDelegate(
+                            .onDrop(of: [.fileURL], delegate: TrackDropDelegate(
                                 destinationIndex: index,
                                 draggedIndex: $draggedIndex,
                                 dropTargetIndex: $dropTargetIndex,
                                 viewModel: viewModel
                             ))
                             .onTapGesture {
+                                let id = track.id
                                 withAnimation(reduceMotion ? .none : popSpring) {
-                                    tappedIndex = index
+                                    tappedTrackID = id
                                 }
                                 viewModel.requestAlbumPillDelayedReveal()
                                 viewModel.jumpToTrack(at: index)
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                    guard tappedTrackID == id else { return }
                                     withAnimation(reduceMotion ? .none : joySpring) {
-                                        tappedIndex = nil
+                                        tappedTrackID = nil
                                     }
                                 }
                             }
@@ -108,12 +118,13 @@ struct QueueView: View {
 
     @ViewBuilder
     private func trackRow(track: TrackAsset, index: Int, isPlaying: Bool, isHovered: Bool = false) -> some View {
+        let isTapped = tappedTrackID == track.id
         HStack(spacing: 8) {
             if isPlaying {
                 Image(systemName: "speaker.wave.2.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(theme.dotActive)
-                    .symbolEffect(.variableColor.iterative)
+                    .symbolEffect(.variableColor.iterative, isActive: !reduceMotion && viewModel.playerState == .playing)
                     .frame(width: 18)
             } else if isHovered {
                 Image(systemName: "play.fill")
@@ -127,7 +138,7 @@ struct QueueView: View {
                     .frame(width: 18, alignment: .trailing)
             }
 
-            Text(track.fileName)
+            Text(track.trackTitle)
                 .font(.system(size: 12))
                 .foregroundStyle(isPlaying ? theme.textPrimary : (isHovered ? theme.textPrimary : theme.textSecondary))
                 .lineLimit(1)
@@ -144,10 +155,11 @@ struct QueueView: View {
         }
         .frame(height: rowHeight)
         .padding(.horizontal, rowHPadding)
+        .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(
-                    tappedIndex == index
+                    isTapped
                     ? theme.dotActive.opacity(0.15)
                     : isPlaying
                         ? theme.dotActive.opacity(0.08)
@@ -168,7 +180,7 @@ struct QueueView: View {
         )
         .offset(x: isHovered ? 3 : 0)
         .animation(reduceMotion ? .none : joySpring, value: isPlaying)
-        .animation(reduceMotion ? .none : popSpring, value: tappedIndex == index)
+        .animation(reduceMotion ? .none : popSpring, value: isTapped)
         .animation(reduceMotion ? .none : joySpring, value: isHovered)
     }
 }
@@ -196,6 +208,7 @@ struct TrackDropDelegate: DropDelegate {
     }
 
     func dropExited(info: DropInfo) {
+        guard dropTargetIndex == destinationIndex else { return }
         withAnimation(.spring(response: 0.35, dampingFraction: 0.65)) {
             dropTargetIndex = nil
         }
@@ -212,7 +225,6 @@ private struct RemoveButton: View {
     var action: () -> Void
     @Environment(\.theme) private var theme
     @State private var isHovering = false
-    @State private var isPressed = false
 
     var body: some View {
         Button(action: action) {
@@ -220,18 +232,19 @@ private struct RemoveButton: View {
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(isHovering ? theme.dotActive : theme.dotActive.opacity(0.6))
                 .frame(width: 20, height: 20)
-                .rotationEffect(.degrees(isPressed ? 90 : 0))
                 .scaleEffect(isHovering ? 1.3 : 1.0)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RemoveButtonPressStyle())
         .onHover { isHovering = $0 }
         .animation(.spring(response: 0.3, dampingFraction: 0.6), value: isHovering)
-        .animation(.spring(response: 0.2, dampingFraction: 0.5), value: isPressed)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in isPressed = true }
-                .onEnded { _ in isPressed = false }
-        )
+    }
+}
+
+private struct RemoveButtonPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .rotationEffect(.degrees(configuration.isPressed ? 90 : 0))
+            .animation(.spring(response: 0.2, dampingFraction: 0.5), value: configuration.isPressed)
     }
 }

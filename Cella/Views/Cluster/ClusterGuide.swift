@@ -28,6 +28,7 @@ struct ClusterGuideOverlay: View {
 
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isFocused: Bool
     @State private var step = 0
     @State private var forward = true
 
@@ -65,18 +66,19 @@ struct ClusterGuideOverlay: View {
             .frame(width: 560, height: 430)
             .aeroCard(radius: CardStyle.radius, wash: 0.08, tint: 0.2)
             .clipShape(RoundedRectangle(cornerRadius: CardStyle.radius))
-            .overlay(
-                RoundedRectangle(cornerRadius: CardStyle.radius)
-                    .stroke(.white.opacity(0.18), lineWidth: 1)
-            )
             .shadow(color: .black.opacity(0.5), radius: 30)
             .contentShape(RoundedRectangle(cornerRadius: CardStyle.radius))
+            .onTapGesture {}
         }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isFocused)
         .onExitCommand { close() }
         .onAppear {
             // Reopening after a tap-out restarts the tour at page 1.
             forward = true
             step = 0
+            isFocused = true
         }
     }
 
@@ -108,19 +110,23 @@ struct ClusterGuideOverlay: View {
         HStack(spacing: 14) {
             GuideTile(icon: pages[step].icon, size: 46, iconSize: 20)
 
-            Text(pages[step].title)
-                .font(.system(size: 20, weight: .bold, design: .rounded))
-                .foregroundStyle(theme.textPrimary)
-                .lineLimit(2, reservesSpace: false)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .id("title-\(step)")
-                .transition(
-                    reduceMotion ? .opacity :
-                        .asymmetric(
-                            insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
-                            removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)
-                        )
-                )
+            ZStack(alignment: .leading) {
+                Text(pages[step].title)
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2, reservesSpace: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .id("title-\(step)")
+                    .transition(
+                        reduceMotion ? .opacity :
+                            .asymmetric(
+                                insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
+                                removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)
+                            )
+                    )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
 
             Text("\(step + 1) of \(pageCount)")
                 .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -175,7 +181,7 @@ struct ClusterGuideOverlay: View {
 
             Spacer()
 
-            HStack(spacing: 7) {
+            HStack(spacing: 0) {
                 ForEach(0..<pageCount, id: \.self) { index in
                     Button {
                         jump(to: index)
@@ -184,6 +190,9 @@ struct ClusterGuideOverlay: View {
                             .fill(index == step ? theme.dotActive : theme.textSecondary.opacity(0.3))
                             .frame(width: index == step ? 18 : 6, height: 6)
                             .animation(.snappy, value: step)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Page \(index + 1)")
@@ -235,18 +244,21 @@ struct ClusterGuideOverlay: View {
     @ViewBuilder
     private var pageBody: some View {
         ZStack(alignment: .top) {
-            switch step {
-            case 0: libraryPage
-            case 1: packTypesPage
-            case 2: cueLabPage
-            case 3: addSongsPage
-            case 4: makePlaylistsPage
-            default: metroGlassPage
+            Group {
+                switch step {
+                case 0: libraryPage
+                case 1: packTypesPage
+                case 2: cueLabPage
+                case 3: addSongsPage
+                case 4: makePlaylistsPage
+                default: metroGlassPage
+                }
             }
+            .id("page-\(step)")
+            .transition(reduceMotion ? .opacity : pageTransition)
         }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .id("page-\(step)")
-        .transition(reduceMotion ? .opacity : pageTransition)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .clipped()
         .animation(.snappy, value: step)
     }
 
@@ -450,7 +462,7 @@ struct ClusterGuideOverlay: View {
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
 
-            Text("A specimen: the real window backdrop, with one glass card floating on it. Five accent themes live in Config.")
+            Text("A specimen: the real window backdrop, with one glass card floating on it. Sound presets and Orquesta live in Config.")
                 .font(.system(size: 11.5))
                 .foregroundStyle(theme.textSecondary)
                 .lineSpacing(3)

@@ -36,15 +36,6 @@ struct LyricMeasuredHeightsKey: PreferenceKey {
     }
 }
 
-/// Hidden measurement pass output: index → lead-half intrinsic text width
-/// (`[DUO]` rows only) — the tail indents to begin just past the lead.
-struct LyricDuoLeadWidthsKey: PreferenceKey {
-    static var defaultValue: [Int: CGFloat] = [:]
-    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, updated in updated })
-    }
-}
-
 struct LyricsView: View {
     let lyrics: [LrcLine]
     let currentTime: TimeInterval
@@ -86,10 +77,6 @@ struct LyricsView: View {
     @State private var measuredHeights: [Int: CGFloat] = [:]
     /// Same for the incoming preview lines.
     @State private var nextMeasuredHeights: [Int: CGFloat] = [:]
-    /// Measured lead-half widths of `[DUO]` rows (index → width).
-    @State private var duoLeadWidths: [Int: CGFloat] = [:]
-    /// Same for the incoming preview lines.
-    @State private var nextDuoLeadWidths: [Int: CGFloat] = [:]
 
     private var displayLyrics: [LrcLine] {
         lyrics
@@ -125,25 +112,25 @@ struct LyricsView: View {
     /// minus one font's height. Wrapped entries then inherit the SAME gap
     /// as short ones instead of colliding with their neighbor.
     private var entryGap: CGFloat { max(10, lineHeight - fontSize) }
+    private var duoEntryGap: CGFloat { min(entryGap, 12) }
 
     /// Vertical room one entry's slot gets: its measured wrapped height
-    /// plus the gap, floored at the legacy pitch. The measurement pass
-    /// renders every row exactly as it displays — `[DUO]` rows report
-    /// their two-line pair — so one dict drives everyone. Unmeasured
-    /// entries fall back to exactly the old fixed slot, so the first
-    /// layout frame is identical to the pre-measurement layout.
-    private func slotHeight(_ index: Int, measured: [Int: CGFloat]) -> CGFloat {
-        let content = measured[index] ?? (lineHeight - entryGap)
-        return max(content + entryGap, lineHeight)
+    /// plus the gap, floored at the legacy pitch. `[DUO]` rows use a tighter
+    /// inter-entry gap so consecutive pairs stay easy to read.
+    private func slotHeight(_ index: Int, lines: [LrcLine], measured: [Int: CGFloat]) -> CGFloat {
+        let isDuo = lines.indices.contains(index) && lines[index].isDuo
+        let fallback = isDuo ? fontSize * 2 + duoPairSpacing : lineHeight - entryGap
+        let content = measured[index] ?? fallback
+        return max(content + (isDuo ? duoEntryGap : entryGap), lineHeight)
     }
 
     /// Slot centers laid out down from y = 0 (the stage's vertical center,
     /// before scrolling). `scrollOffset` then re-centers the current line.
-    private func slotCenters(measured: [Int: CGFloat], count: Int) -> [CGFloat] {
-        guard count > 0 else { return [] }
-        let heights = (0..<count).map { slotHeight($0, measured: measured) }
+    private func slotCenters(lines: [LrcLine], measured: [Int: CGFloat]) -> [CGFloat] {
+        guard !lines.isEmpty else { return [] }
+        let heights = lines.indices.map { slotHeight($0, lines: lines, measured: measured) }
         var centers: [CGFloat] = []
-        centers.reserveCapacity(count)
+        centers.reserveCapacity(lines.count)
         var y: CGFloat = 0
         for h in heights {
             centers.append(y + h / 2)
@@ -152,17 +139,21 @@ struct LyricsView: View {
         return centers
     }
 
+    /// Consecutive duet entries alternate sides inside the lyric column.
+    private func duoAlignment(for index: Int, in lines: [LrcLine]) -> Alignment {
+        guard lines.indices.contains(index) else { return .leading }
+        let ordinal = lines.prefix(index + 1).filter { $0.isDuo }.count - 1
+        return ordinal.isMultiple(of: 2) ? .leading : .trailing
+    }
+
     /// Offscreen copies of the lines at the true display font/width, read
     /// through a background GeometryReader. `fixedSize(vertical:)` makes
     /// Text report its fully wrapped height instead of the ambient frame's.
-    /// `[DUO]` rows render their two-line pair here exactly as on screen,
-    /// and additionally report the lead-half's intrinsic width separately.
+    /// `[DUO]` rows render their two-line pair here exactly as on screen.
     private func measureLayer(_ lines: [LrcLine], width: CGFloat) -> some View {
         ZStack {
             ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                // Primary pass — the row exactly as it displays; its height
-                // feeds the slot math (duo rows report their pair).
-                lyricRowBody(line, pointSize: fontSize, rowWidth: width)
+                lyricRowBody(line, pointSize: fontSize)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(width: width)
                     .background(
@@ -172,21 +163,6 @@ struct LyricsView: View {
                                 value: [index: g.size.height])
                         }
                     )
-
-                if line.isDuo && !line.duoLead.isEmpty {
-                    // Lead-half width — feeds the current row's seam indent.
-                    Text(line.duoLead)
-                        .font(.system(size: fontSize, weight: .bold, design: .rounded))
-                        .fixedSize()
-                        .hidden()
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(
-                                    key: LyricDuoLeadWidthsKey.self,
-                                    value: [index: g.size.width])
-                            }
-                        )
-                }
             }
         }
         .hidden()
@@ -220,6 +196,12 @@ struct LyricsView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .clipped()
+        .onChange(of: lyrics.first?.id) { _, _ in
+            measuredHeights = [:]
+        }
+        .onChange(of: nextLyrics.first?.id) { _, _ in
+            nextMeasuredHeights = [:]
+        }
     }
 
     // MARK: - Float
@@ -242,32 +224,20 @@ struct LyricsView: View {
     /// is already docked to 89% (trailing split mode).
     private let duoTailEdgeInset: CGFloat = 0.035
 
-    /// Seam between the lead's end and the tail's start on a [DUO] row —
-    /// the tail is indented to begin just past the lead's text instead of
-    /// hugging the column's right edge.
-    private let duoSeamGap: CGFloat = 12
-    /// Inside-a-pair spacing: a small gap between the two stacked lines of
-    /// a [DUO] row — roomier than the overlap, still tighter than a
-    /// normal row's line pitch.
-    private let duoPairSpacing: CGFloat = 8
+    /// Inside-a-pair spacing: generous enough to read as two distinct lyric
+    /// lines while staying tighter than the gap between separate entries.
+    private let duoPairSpacing: CGFloat = 10
 
-    /// The row's text body. A `[DUO]` row always breaks into two stacked
-    /// single lines: the lead is line 1 left-aligned, the tail is line 2
-    /// also left-aligned — except on the **current** row (`duoExpanded`),
-    /// where the tail indents to begin just past the lead's end
-    /// (`duoSeamGap` after it) and ellipsizes at the column's right
-    /// boundary (`tailInset` from the edge). `rowWidth` is the column
-    /// width and `duoLeadWidth` the measured lead-text width (0 until
-    /// measured). Shared by the on-screen lyrics and the hidden
-    /// measurement pass so both size identically.
+    /// The row's text body. A `[DUO]` row breaks into two stacked lines.
+    /// Both lines share one edge (`duoAlignment`), so the second line never
+    /// shifts independently and consecutive duets can zig-zag left/right.
     @ViewBuilder
     private func lyricRowBody(
         _ line: LrcLine,
         pointSize: CGFloat,
-        duoExpanded: Bool = false,
-        tailInset: CGFloat = 0,
-        rowWidth: CGFloat = 0,
-        duoLeadWidth: CGFloat = 0
+        duoAlignment: Alignment = .leading,
+        textAlignment: TextAlignment = .leading,
+        tailInset: CGFloat = 0
     ) -> some View {
         if line.isDuo {
             VStack(alignment: .leading, spacing: duoPairSpacing) {
@@ -275,28 +245,23 @@ struct LyricsView: View {
                     Text(line.duoLead)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: duoAlignment)
                 }
                 if !line.duoTail.isEmpty {
-                    // Current line: the tail starts just past the lead's
-                    // end. Previous/upcoming lines: stacked plain left.
-                    let indent = (duoExpanded && !line.duoLead.isEmpty)
-                        ? duoLeadWidth + duoSeamGap
-                        : 0
-                    let boundary = max(40, rowWidth - tailInset)
-                    let available = max(40, boundary - indent)
                     Text(line.duoTail)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: available, alignment: .leading)
-                        .padding(.leading, indent)
+                        .frame(maxWidth: .infinity, alignment: duoAlignment)
                 }
             }
             .font(.system(size: pointSize, weight: .bold, design: .rounded))
+            .multilineTextAlignment(duoAlignment == .trailing ? .trailing : .leading)
+            .padding(.trailing, tailInset)
         } else {
             Text(line.text)
                 .font(.system(size: pointSize, weight: .bold, design: .rounded))
                 .lineLimit(maxLines)
+                .multilineTextAlignment(textAlignment)
                 .truncationMode(.tail)
         }
     }
@@ -333,7 +298,7 @@ struct LyricsView: View {
         // Tail inset only for the centered column — the docked (trailing)
         // split mode's column already ends at the header's text edge.
         let duoTailInset = textAlignment == .trailing ? 0 : geo.size.width * duoTailEdgeInset
-        let centers = slotCenters(measured: measuredHeights, count: lines.count)
+        let centers = slotCenters(lines: lines, measured: measuredHeights)
         let scrollOffset = currentIndex >= 0 ? -centers[currentIndex] : CGFloat(0)
         let currentY = currentIndex >= 0 ? centers[currentIndex] : CGFloat(0)
 
@@ -346,6 +311,9 @@ struct LyricsView: View {
                 let normalizedDist = min(distFromCenter / (lineHeight * 3.0), 1.0)
                 let isCurrent = index == currentIndex
                 let isPast = index < currentIndex
+                let rowAlignment = line.isDuo
+                    ? duoAlignment(for: index, in: lines)
+                    : column.frameAlignment
 
                 let opacity = isCurrent ? 1.0 : max(0.0, 1.0 - normalizedDist * 1.5)
                 let scale: CGFloat = (isCurrent || uniformLineSize) ? 1.0 : max(0.85, 1.0 - normalizedDist * 0.15)
@@ -370,10 +338,9 @@ struct LyricsView: View {
                     lyricRowBody(
                         line,
                         pointSize: (isCurrent || uniformLineSize) ? fontSize : fontSize * 0.75,
-                        duoExpanded: isCurrent,
-                        tailInset: duoTailInset,
-                        rowWidth: column.frameWidth,
-                        duoLeadWidth: duoLeadWidths[index] ?? 0)
+                        duoAlignment: duoAlignment(for: index, in: lines),
+                        textAlignment: column.textAlignment,
+                        tailInset: duoTailInset)
                         .foregroundStyle(textStyle)
                         .opacity(opacity)
                         .scaleEffect(
@@ -396,8 +363,7 @@ struct LyricsView: View {
                                 }
                             }
                         }
-                        .frame(width: column.frameWidth, alignment: column.frameAlignment)
-                        .multilineTextAlignment(column.textAlignment)
+                        .frame(width: column.frameWidth, alignment: rowAlignment)
                         .offset(x: column.shift, y: fixedY)
                 }
             }
@@ -405,14 +371,12 @@ struct LyricsView: View {
             // Hidden measurement pass feeding the slot heights above.
             measureLayer(lines, width: column.frameWidth)
                 .onPreferenceChange(LyricMeasuredHeightsKey.self) { measuredHeights = $0 }
-                .onPreferenceChange(LyricDuoLeadWidthsKey.self) { duoLeadWidths = $0 }
         }
         .offset(y: scrollOffset)
         .animation(.lyricsSpring, value: currentIndex)
         // Slots reflowing as measurements land stays in the lyric-glide
         // family — no pop.
         .animation(.lyricsSpring, value: measuredHeights)
-        .animation(.lyricsSpring, value: duoLeadWidths)
     }
 
     // MARK: - Next Lyrics
@@ -423,7 +387,7 @@ struct LyricsView: View {
         let previews = Array(nextLyrics.prefix(5))
         let duoTailInset = textAlignment == .trailing ? 0 : geo.size.width * duoTailEdgeInset
         let ni = nextCurrentIndex
-        let centers = slotCenters(measured: nextMeasuredHeights, count: previews.count)
+        let centers = slotCenters(lines: previews, measured: nextMeasuredHeights)
         // The virtual "incoming current" anchor sits two slots past the
         // preview head. Beyond the measured range it extrapolates at the
         // nominal pitch so the tail never reads a missing center.
@@ -448,6 +412,9 @@ struct LyricsView: View {
 
                 let fx = isCenter ? 0 : floatX(index + 100, time: time)
                 let fy = isCenter ? 0 : floatY(index + 100, time: time)
+                let rowAlignment = line.isDuo
+                    ? duoAlignment(for: index, in: previews)
+                    : column.frameAlignment
 
                 let nearFadeNext = max(0, 1.0 - normalizedDist * 1.4)
                 let otherNext = textBase.opacity(0.12 + 0.55 * nearFadeNext)
@@ -455,24 +422,21 @@ struct LyricsView: View {
                 lyricRowBody(
                     line,
                     pointSize: (isCenter || uniformLineSize) ? fontSize : fontSize * 0.75,
-                    duoExpanded: isCenter,
-                    tailInset: duoTailInset,
-                    rowWidth: column.frameWidth,
-                    duoLeadWidth: nextDuoLeadWidths[index] ?? 0)
+                    duoAlignment: duoAlignment(for: index, in: previews),
+                    textAlignment: column.textAlignment,
+                    tailInset: duoTailInset)
                     .foregroundStyle(isCenter ? (currentLineStyle ?? AnyShapeStyle(textBase)) : AnyShapeStyle(otherNext))
                     .opacity(opacity)
                     .scaleEffect(scale, anchor: .center)
                     .shadow(color: .white.opacity(isCenter ? 0.38 : 0), radius: 1, x: 0, y: -1)
                     .blur(radius: blur)
-                    .frame(width: column.frameWidth, alignment: column.frameAlignment)
-                    .multilineTextAlignment(column.textAlignment)
+                    .frame(width: column.frameWidth, alignment: rowAlignment)
                     .offset(x: fx + column.shift, y: yOffset + fy)
             }
 
             // Same measured-slot treatment for the incoming preview stack.
             measureLayer(previews, width: column.frameWidth)
                 .onPreferenceChange(LyricMeasuredHeightsKey.self) { nextMeasuredHeights = $0 }
-                .onPreferenceChange(LyricDuoLeadWidthsKey.self) { nextDuoLeadWidths = $0 }
         }
     }
 }

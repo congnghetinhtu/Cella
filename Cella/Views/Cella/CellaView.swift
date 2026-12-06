@@ -13,17 +13,56 @@ struct CellaView: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
+        VStack(spacing: 16) {
+            Spacer(minLength: 8)
 
             screenStage
 
             HStack(spacing: 14) {
+                // Beatmatch Only pill — before the playing pill, shown when active.
+                if viewModel.beatmatchOnly {
+                    BeatmatchOnlyPill()
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 NowPlayingBar(viewModel: viewModel, selectedTab: .constant(.cella))
                 AlbumPill(viewModel: viewModel)
+                // Next Up appears when the Album pill is toggled open.
+                if viewModel.albumPickerVisible {
+                    NextUpPill(viewModel: viewModel)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
             }
+            .animation(.smooth(duration: 0.3), value: viewModel.albumPickerVisible)
+            .animation(.smooth(duration: 0.3), value: viewModel.beatmatchOnly)
 
-            Spacer()
+            // Fixed bottom slot beneath the playing bar so appearing/dismissing
+            // the LRC → Clarc pill never shifts NowPlayingBar or the 21:9 screen.
+            ZStack(alignment: .top) {
+                if let pending = viewModel.pendingLrcConversion {
+                    LrcToClarcConfirmPill(
+                        pending: pending,
+                        queueCount: viewModel.pendingLrcConversions.count,
+                        onConfirm: {
+                            withAnimation(.snappy) {
+                                viewModel.confirmPendingLrcConversion()
+                            }
+                        },
+                        onCancel: {
+                            withAnimation(.snappy) {
+                                viewModel.cancelPendingLrcConversion()
+                            }
+                        }
+                    )
+                    .transition(
+                        .asymmetric(
+                            insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94)),
+                            removal: .opacity.combined(with: .scale(scale: 0.96))
+                        )
+                    )
+                }
+            }
+            .frame(height: 54, alignment: .top)
+            .animation(.spring(response: 0.36, dampingFraction: 0.82), value: viewModel.pendingLrcConversion?.id)
         }
         .onDrop(of: [.fileURL], isTargeted: .constant(false)) { providers in
             // Lyric files route to the same handler the app-wide drop zone
@@ -78,74 +117,319 @@ struct CellaView: View {
 
 }
 
+// MARK: - Beatmatch Only Pill
+
+/// Shown before the playing pill when Beatmatch Only is active
+/// (hold B 3s; tap B again to turn off). Only Beatmatch Blend transitions.
+private struct BeatmatchOnlyPill: View {
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+            Text("Beatmatch Only")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .frame(height: 30)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(
+            Capsule().fill(
+                LinearGradient(
+                    colors: [theme.dotActive, theme.haloSecondary],
+                    startPoint: .leading, endPoint: .trailing
+                )
+            )
+        )
+        .aeroGloss(radius: 999, opacity: 0.12)
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.3), lineWidth: 1))
+        .shadow(color: theme.dotActive.opacity(0.5), radius: 6)
+        .contentShape(Capsule())
+    }
+}
+
+// MARK: - Next Up Pill
+
+/// Shows which song will play next — a song armed onto the 21:9 stage wins,
+/// otherwise the natural next in queue order. Never reorders the album.
+private struct NextUpPill: View {
+    var viewModel: PlayerViewModel
+    @Environment(\.theme) private var theme
+
+    private var next: TrackAsset? { viewModel.nextUpTrack }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(theme.dotInactiveDeep)
+                Image(systemName: "arrow.right.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.dotActive)
+            }
+            .frame(width: 26, height: 26)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Next")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
+                Text(next?.trackTitle ?? "—")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 160, alignment: .leading)
+                if let next, !next.displayArtist.isEmpty {
+                    Text(next.displayArtist)
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(theme.dotActive.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 160, alignment: .leading)
+                }
+            }
+            // Ready badge: only for the single upcoming song, once it's analyzed.
+            if next?.analysis != nil { readyBadge }
+        }
+        .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
+        .frame(height: 36)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Capsule().fill(.white.opacity(0.16)))
+        .aeroGloss(radius: 999, opacity: 0.08)
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+        .contentShape(Capsule())
+    }
+
+    /// "Ready" badge — upcoming song has cached analysis ready for transition matching.
+    private var readyBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 7, weight: .bold))
+            Text("Ready").font(.system(size: 8, weight: .bold, design: .monospaced))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(Capsule().fill(theme.dotActive.opacity(0.85)))
+    }
+}
+
 // MARK: - Right Volume Rail (mirrors the left status dots)
 
 // Thin full-height level bar mirroring the left dots column (lyric pill 42
-// + 3×15 dots + 3×12 gaps = 123pt). Aero glass, visible only while volume
-// is being adjusted — fades out after. Wide invisible hit area for grabs.
+// + 3×15 dots + 3×12 gaps = 123pt). Crystal-clear transparent glass tube that
+// organically blooms wider while scrolling/dragging, stretches elastically at
+// 0% / 100%, shows live % + adaptive speaker icon, and glides out smoothly.
 private let statusRailHeight: CGFloat = 123
 
 private struct RightVolumeRail: View {
     var viewModel: PlayerViewModel
     @Environment(\.theme) private var theme
-    @State private var adjusting = false
+    @State private var visible = false
+    @State private var isHovering = false
+    @State private var isDragging = false
+    @State private var hoveringSpeaker = false
     @State private var hideTask: Task<Void, Never>?
 
     private var volume: Float { viewModel.currentVolume }
+    private var overscroll: CGFloat { viewModel.volumeOverscroll }
+    private var isActivelyAdjusting: Bool { isDragging || viewModel.isVolumeActivelyAdjusting }
+    private var isShown: Bool { visible || isHovering || isDragging }
+
+    private var railWidth: CGFloat {
+        isActivelyAdjusting ? 9 : (isHovering ? 7.5 : 6)
+    }
+
+    private var speakerSymbol: String {
+        if volume < 0.01 { return "speaker.slash.fill" }
+        if volume < 0.35 { return "speaker.wave.1.fill" }
+        if volume < 0.72 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
+    private func wakeRail(autoHideAfter seconds: Double = 1.6) {
+        if !visible {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                visible = true
+            }
+        }
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !isDragging && !isHovering else { return }
+                withAnimation(.easeOut(duration: 0.45)) {
+                    visible = false
+                }
+            }
+        }
+    }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            Capsule()
-                .fill(theme.screenBackground.opacity(0.45))
-                .frame(width: 5, height: statusRailHeight)
-            Capsule()
-                .fill(.ultraThinMaterial)
-                .frame(width: 5, height: statusRailHeight)
-            Capsule()
-                .fill(
+        let stretch = abs(overscroll)
+        let scaleY = 1.0 + stretch * 0.055
+        let scaleX = 1.0 - stretch * 0.055
+        let anchor: UnitPoint = overscroll >= 0 ? .bottom : .top
+        let fillHeight = max(0, statusRailHeight * CGFloat(volume))
+
+        VStack(spacing: 8) {
+            // Subtle numeric percentage readout — rides gently with upward elastic stretch.
+            Text("\(Int((volume * 100).rounded()))")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(volume < 0.01 ? theme.textSecondary : theme.textPrimary)
+                .contentTransition(.numericText())
+                .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                .opacity(isShown ? (isActivelyAdjusting || isHovering ? 0.92 : 0.65) : 0)
+                .offset(y: overscroll > 0 ? -overscroll * 5.0 : 0)
+                .animation(.interactiveSpring(response: 0.16, dampingFraction: 0.88), value: volume)
+                .animation(.spring(response: 0.30, dampingFraction: 0.58), value: overscroll)
+
+            // Crystal-clear transparent glass tube with liquid aurora column.
+            ZStack(alignment: .bottom) {
+                // Transparent Metro Glass backing (matching NowPlayingBar & AlbumPill).
+                Capsule()
+                    .fill(.white.opacity(isActivelyAdjusting ? 0.20 : 0.14))
+                    .frame(width: railWidth, height: statusRailHeight)
+
+                // Liquid aurora fill clipped strictly inside the glass capsule.
+                ZStack(alignment: .top) {
+                    Rectangle()
+                        .fill(
+                            LinearGradient(
+                                colors: [theme.haloPrimary, theme.haloSecondary, theme.dotActive],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+
+                    // Subtle bright meniscus highlight on the top surface of the liquid.
                     LinearGradient(
-                        colors: [.white.opacity(0.28), .white.opacity(0.02)],
-                        startPoint: .top,
-                        endPoint: .center
-                    )
-                )
-                .frame(width: 5, height: statusRailHeight)
-                .allowsHitTesting(false)
-            Capsule()
-                .fill(
-                    LinearGradient(
-                        colors: [theme.haloPrimary, theme.dotActive],
+                        colors: [.white.opacity(volume > 0.02 ? 0.55 : 0), .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     )
-                )
-                .frame(width: 5, height: max(5, statusRailHeight * CGFloat(volume)))
-                .shadow(color: theme.dotActive.opacity(0.7), radius: 8)
-            Capsule()
-                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
-                .frame(width: 5, height: statusRailHeight)
-        }
-        .opacity(adjusting ? 1 : 0)
-        .animation(.smooth(duration: 0.3), value: adjusting)
-        .animation(.smooth(duration: 0.15), value: volume)
-        .frame(width: 24)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    viewModel.setVolume(Float(max(0, min(1, 1 - Double(value.location.y / statusRailHeight)))))
+                    .frame(height: 6)
                 }
+                .frame(width: railWidth, height: fillHeight)
+                .frame(width: railWidth, height: statusRailHeight, alignment: .bottom)
+                .clipShape(Capsule())
+
+                // Subtle vertical glass sheen + transparent crisp rim.
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [.white.opacity(0.28), .white.opacity(0.02)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: railWidth, height: statusRailHeight)
+                    .allowsHitTesting(false)
+
+                Capsule()
+                    .strokeBorder(.white.opacity(isActivelyAdjusting ? 0.36 : 0.22), lineWidth: 1)
+                    .frame(width: railWidth, height: statusRailHeight)
+                    .allowsHitTesting(false)
+            }
+            .shadow(
+                color: theme.dotActive.opacity(volume > 0.01 ? (isActivelyAdjusting ? 0.55 : 0.35) : 0),
+                radius: isActivelyAdjusting ? 10 : 6
+            )
+            .shadow(color: .black.opacity(0.32), radius: 3, y: 1)
+            .scaleEffect(x: scaleX, y: scaleY, anchor: anchor)
+            .offset(y: -overscroll * 2.5)
+            .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isActivelyAdjusting)
+            .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isHovering)
+            .animation(.interactiveSpring(response: 0.13, dampingFraction: 0.86), value: volume)
+            .animation(.spring(response: 0.30, dampingFraction: 0.58), value: overscroll)
+            .frame(width: 28, height: statusRailHeight)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        isDragging = true
+                        hideTask?.cancel()
+                        let raw = 1.0 - Double(value.location.y / statusRailHeight)
+                        let clamped = Float(max(0.0, min(1.0, raw)))
+                        let dragOverscroll: CGFloat
+                        if raw > 1.0 {
+                            dragOverscroll = CGFloat(tanh((raw - 1.0) * 2.5))
+                        } else if raw < 0.0 {
+                            dragOverscroll = -CGFloat(tanh((-raw) * 2.5))
+                        } else {
+                            dragOverscroll = 0
+                        }
+                        viewModel.setVolumeFromDrag(clamped, overscroll: dragOverscroll)
+                    }
+                    .onEnded { _ in
+                        isDragging = false
+                        viewModel.endVolumeDrag()
+                        wakeRail(autoHideAfter: 1.4)
+                    }
+            )
+
+            // Adaptive speaker glyph — tap to quick mute / restore.
+            Button {
+                viewModel.toggleMuteVolume()
+                wakeRail(autoHideAfter: 1.6)
+            } label: {
+                Image(systemName: speakerSymbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(
+                        volume < 0.01
+                            ? theme.textSecondary
+                            : (hoveringSpeaker ? .white : theme.textPrimary.opacity(0.9))
+                    )
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 22, height: 18)
+                    .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                    .scaleEffect(hoveringSpeaker ? 1.12 : 1.0)
+                    .animation(.snappy(duration: 0.16), value: hoveringSpeaker)
+            }
+            .buttonStyle(.plain)
+            .disabled(!isShown)
+            .offset(y: overscroll < 0 ? -overscroll * 5.0 : 0)
+            .animation(.spring(response: 0.30, dampingFraction: 0.58), value: overscroll)
+            .onHover { hoveringSpeaker = $0 }
+            .help(volume < 0.01 ? "Unmute" : "Mute")
+        }
+        .frame(width: 30)
+        .opacity(isShown ? 1 : 0)
+        .offset(x: isShown ? 0 : 10)
+        .scaleEffect(isShown ? 1.0 : 0.92, anchor: .trailing)
+        .animation(
+            isShown
+                ? .spring(response: 0.34, dampingFraction: 0.82)
+                : .easeOut(duration: 0.42),
+            value: isShown
         )
-        .onChange(of: volume) {
-            adjusting = true
-            hideTask?.cancel()
-            hideTask = Task {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                guard !Task.isCancelled else { return }
-                await MainActor.run { adjusting = false }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering {
+                hideTask?.cancel()
+                visible = true
+            } else if visible && !isDragging {
+                wakeRail(autoHideAfter: 1.0)
             }
         }
-        .help("Volume \(Int(volume * 100))% — drag to adjust, or scroll on the screen")
+        .onChange(of: viewModel.volumeInteractionTick) {
+            wakeRail(autoHideAfter: 1.6)
+        }
+        .onChange(of: volume) {
+            wakeRail(autoHideAfter: 1.6)
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            hideTask = nil
+        }
+        .help("Volume \(Int((volume * 100).rounded()))% — drag, scroll on screen, or click speaker to mute")
     }
 }
 
@@ -329,6 +613,156 @@ private struct LeftStatusDots: View {
                     withAnimation(.lyricsSpring) { lyricFlash = false }
                 }
             }
+        }
+    }
+}
+
+// MARK: - LRC → Clarc Confirmation Pill (transparent sibling of AlbumPill & NowPlayingBar)
+
+/// Crystal-clear Metro Glass pill styled identically to `AlbumPill` & `NowPlayingBar`
+/// (transparent `.white.opacity(0.16)` + `.aeroGloss` — no opaque blur). Shown below
+/// `NowPlayingBar` immediately on a `.lrc` drop (lyrics stay hidden until confirmed),
+/// or after 5 seconds when playing a song already backed by a legacy `.lrc` file.
+struct LrcToClarcConfirmPill: View {
+    let pending: PlayerViewModel.PendingLrcConversion
+    var queueCount: Int = 1
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.theme) private var theme
+    @State private var hoveringReturn = false
+    @State private var hoveringCancel = false
+    @State private var gradientAngle: Double = 0
+    @State private var gradientTimer: Timer?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // Left 26×26 icon tile — exact sibling of AlbumPill's cover tile.
+            ZStack {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(theme.dotInactiveDeep)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.dotActive.opacity(0.95))
+            }
+            .frame(width: 26, height: 26)
+
+            // Compact stacked metadata — exact typography of AlbumPill.
+            VStack(alignment: .leading, spacing: 1) {
+                Text(pending.isUpgrade ? "Upgrade LRC → Clarc" : "Convert LRC → Clarc")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
+
+                HStack(spacing: 5) {
+                    Text(pending.sourceURL.lastPathComponent)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 175, alignment: .leading)
+
+                    if queueCount > 1 {
+                        Text("1/\(queueCount)")
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.dotActive.opacity(0.85))
+                    }
+                }
+            }
+
+            // Luminous Clarc Return badge — mirrors AlbumPill's Hi-So & NowPlayingBar's Clarc Lyric badge.
+            Button(action: onConfirm) {
+                HStack(spacing: 4) {
+                    Image(systemName: "return")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("Return")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.28), radius: 1, y: 0.5)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [theme.haloPrimary, theme.haloSecondary, theme.haloAccent],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .overlay(
+                            Rectangle()
+                                .fill(
+                                    AngularGradient(
+                                        colors: [
+                                            .clear, .clear,
+                                            .white.opacity(0.28),
+                                            .clear, .clear,
+                                            .white.opacity(0.18),
+                                            .clear, .clear
+                                        ],
+                                        center: .center,
+                                        angle: .degrees(gradientAngle)
+                                    )
+                                )
+                                .blendMode(.overlay)
+                        )
+                        .overlay(
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.32), .white.opacity(0.02)],
+                                        startPoint: .top,
+                                        endPoint: .center
+                                    )
+                                )
+                                .allowsHitTesting(false)
+                        )
+                )
+                .clipShape(Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(hoveringReturn ? 0.55 : 0.35), lineWidth: 1))
+                .shadow(color: theme.haloPrimary.opacity(hoveringReturn ? 0.65 : 0.5), radius: hoveringReturn ? 8 : 6)
+                .scaleEffect(hoveringReturn ? 1.03 : 1.0)
+                .animation(.snappy(duration: 0.16), value: hoveringReturn)
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringReturn = $0 }
+            .help(pending.isUpgrade
+                ? "Press Return (Enter) to upgrade this .lrc to Clarc"
+                : "Press Return (Enter) to convert this .lrc to Clarc")
+
+            // Subtle dismiss icon — exact sibling of AlbumPill's clear button.
+            Button(action: onCancel) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(hoveringCancel ? theme.textPrimary : theme.textSecondary)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringCancel = $0 }
+            .help("Dismiss (Esc)")
+        }
+        .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
+        .frame(height: 36)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Capsule().fill(.white.opacity(0.16)))
+        .aeroGloss(radius: 999, opacity: 0.08)
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+        .contentShape(Capsule())
+        .onAppear {
+            guard gradientTimer == nil else { return }
+            gradientTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+                withAnimation(.linear(duration: 0.05)) {
+                    gradientAngle += 2.5
+                }
+            }
+        }
+        .onDisappear {
+            gradientTimer?.invalidate()
+            gradientTimer = nil
         }
     }
 }

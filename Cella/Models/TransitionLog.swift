@@ -29,6 +29,7 @@ struct TransitionLog: Sendable, Identifiable {
     let style: TransitionStyle
     let reason: String
     let tempoRate: Double
+    let outgoingWindDownRate: Double
     let incomingEntryTime: Double
     let outBeatConfidence: Float
     let inBeatConfidence: Float
@@ -44,6 +45,7 @@ struct TransitionLog: Sendable, Identifiable {
         style: TransitionStyle = .beatmatchBlend,
         reason: String = "",
         tempoRate: Double = 1.0,
+        outgoingWindDownRate: Double = 1.0,
         incomingEntryTime: Double = 0,
         outBeatConfidence: Float = 0,
         inBeatConfidence: Float = 0,
@@ -57,6 +59,7 @@ struct TransitionLog: Sendable, Identifiable {
         self.style = style
         self.reason = reason
         self.tempoRate = tempoRate
+        self.outgoingWindDownRate = outgoingWindDownRate
         self.incomingEntryTime = incomingEntryTime
         self.outBeatConfidence = outBeatConfidence
         self.inBeatConfidence = inBeatConfidence

@@ -268,10 +268,10 @@ struct ClarcParser {
         out.append("")
         out.append("[lyrics]")
         for line in lines {
-            let t = line.time
-            let minutes = Int(t) / 60
-            let seconds = Int(t) % 60
-            let hundredths = Int(((t - Double(Int(t))) * 100).rounded())
+            let totalCs = Int((max(0, line.time) * 100.0).rounded())
+            let minutes = totalCs / 6000
+            let seconds = (totalCs / 100) % 60
+            let hundredths = totalCs % 100
             let stamp = line.isHarmony
                 ? String(format: "[har %02d:%02d.%02d]", minutes, seconds, hundredths)
                 : String(format: "[%02d:%02d.%02d]", minutes, seconds, hundredths)

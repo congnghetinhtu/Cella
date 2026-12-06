@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UniformTypeIdentifiers
 
 struct CellaScreenView: View {
     var viewModel: PlayerViewModel?
@@ -24,6 +25,12 @@ struct CellaScreenView: View {
     @State private var swipeProgress: CGFloat = 0
     @State private var swipeTask: Task<Void, Never>?
     @State private var swipeActive: Bool = false
+    /// 21:9 drop zone (lyric + song header) is currently targeted by a drag.
+    @State private var songDropTargeted = false
+    /// Two-song bridge: outgoing progress captured at autoMix start.
+    @State private var bridgeFrom: CGFloat = 0
+    /// Increments on autoMix start + land to animate the bridge.
+    @State private var transitionBridgeToken = 0
 
     private static let barWidth: CGFloat = 516 // 9 columns × 36pt + 8 gaps × 24pt (legacy pattern grid metrics)
 
@@ -161,7 +168,8 @@ struct CellaScreenView: View {
     private var fullLyricsLayer: some View {
         if showFullLyrics, let vm = viewModel {
             // Picker open pulls matched lyrics leading-left (header hides);
-            // real lines dock right beside the header, gaps stay centered.
+            // real lines dock right beside the header, gaps and duet rows
+            // stay centered with the full lyric column.
             let align: TextAlignment = vm.albumPickerVisible ? .leading
                 : lyricSplitActive ? .trailing : .center
             LyricsView(
@@ -413,9 +421,7 @@ struct CellaScreenView: View {
 
     private var bottomBar: some View {
         GeometryReader { geo in
-            TimelineView(.animation) { _ in
-                ambientBar(availableWidth: geo.size.width)
-            }
+            ambientBar(availableWidth: geo.size.width)
         }
         .frame(height: 36)
     }
@@ -442,16 +448,19 @@ struct CellaScreenView: View {
                 Text(text)
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(theme.textPrimary)
+                    .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .background(Capsule().fill(theme.dotActive.opacity(0.22)))
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+                    .background(Capsule().fill(.white.opacity(0.16)))
+                    .aeroGloss(radius: 999, opacity: 0.08)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
                     .shadow(color: theme.dotActive.opacity(0.35), radius: 6)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .padding(.top, 10)
             }
         }
+        .allowsHitTesting(false)
         .animation(.snappy, value: viewModel?.introSkipBadge)
     }
 
@@ -483,6 +492,43 @@ struct CellaScreenView: View {
                     lastStableTrack = viewModel?.mixQueue?.currentTrack
                 }
             }
+            // 21:9 zone (lyric + song header): drag a song here to arm it as
+            // the next transition. Lyric drops are forwarded; only audio songs
+            // trigger `prepareTransitionTo`. Does not start the blend.
+            .onDrop(of: [.fileURL], isTargeted: $songDropTargeted) { providers in
+                handleScreenDrop(providers)
+            }
+            .overlay(alignment: .center) {
+                if songDropTargeted {
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(theme.dotActive.opacity(0.85), lineWidth: 2)
+                        .background(RoundedRectangle(cornerRadius: 16).fill(theme.dotActive.opacity(0.06)))
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+
+    /// Handles a drop on the 21:9 stage. Audio songs arm a transition; lyric
+    /// files route to the app-wide lyric handler. Returns `true` (consumed).
+    private func handleScreenDrop(_ providers: [NSItemProvider]) -> Bool {
+        let group = DispatchGroup()
+        var urls: [URL] = []
+        for provider in providers {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                defer { group.leave() }
+                if let url { urls.append(url) }
+            }
+        }
+        group.notify(queue: .main) {
+            guard let vm = viewModel else { return }
+            let ext = { (u: URL) in u.pathExtension.lowercased() }
+            let songs = urls.filter { PlayerViewModel.droppedAudioExtensions.contains(ext($0)) }
+            let lrcs = urls.filter { PlayerViewModel.droppedLrcExtensions.contains(ext($0)) }
+            if let song = songs.first { vm.prepareTransitionTo(url: song) }
+            if !lrcs.isEmpty { vm.handleDroppedLrcs(lrcs) }
+        }
+        return true
     }
 
     // MARK: - Volume Scroll Monitor
@@ -505,30 +551,36 @@ struct CellaScreenView: View {
 
     @discardableResult
     private func handleScrollWheel(_ event: NSEvent) -> Bool {
-        guard let vm = viewModel else { return false }
-        // Only handle vertical scroll with meaningful delta
-        let raw = event.scrollingDeltaY
-        guard abs(raw) > 0.1 else { return false }
-        let newVolume = max(0, min(1, vm.currentVolume + Float(raw) * 0.001))
-        vm.setVolumeForScroll(newVolume)
+        guard let vm = viewModel, !vm.albumPickerVisible else { return false }
+        if event.phase == .ended || event.phase == .cancelled
+            || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+            vm.endVolumeScroll()
+            return false
+        }
+        let rawY = event.scrollingDeltaY
+        let rawX = event.scrollingDeltaX
+        // Ignore horizontal-dominant swipes and tiny sensor jitter.
+        guard abs(rawY) > 0.05, abs(rawY) * 1.15 >= abs(rawX) else { return false }
+        vm.adjustVolumeByScroll(deltaY: rawY, isPrecise: event.hasPreciseScrollingDeltas)
         return true
     }
 
     // MARK: - Song Header (expressive title/artist, no-lyric + slim)
 
     /// Split: full mode with a real (non-"..." gap) line current — lyrics
-    /// dock right while the header takes the left. During "..." gaps (or
-    /// before the first line) the lyric line stays centered and the header
-    /// hides.
+    /// dock right while the header takes the left. During "..." gaps and
+    /// current `[DUO]` rows the lyric line stays centered and the header
+    /// hides, giving the two stacked duet lines the full lyric column.
     /// Gap behavior is CLARC-only: for .lrc lyrics the dots are an ordinary
     /// line — the split stays docked and the header stays put.
     private var lyricSplitActive: Bool {
         guard showFullLyrics else { return false }
         let idx = currentLyricIndex
         guard idx >= 0, let vm = viewModel, idx < vm.currentLyrics.count else { return false }
+        let line = vm.currentLyrics[idx]
         let isClarcGap = vm.currentLyricsIsClarc
-            && Self.isPlaceholderLyric(vm.currentLyrics[idx].text)
-        return !isClarcGap
+            && Self.isPlaceholderLyric(line.text)
+        return !isClarcGap && !line.isDuo
     }
 
     /// True when the current track has matched lyrics containing at least one
@@ -757,6 +809,7 @@ struct CellaScreenView: View {
             // Hold fully visible briefly, then smoothly fade out orb while
             // continuing the sweep progress to complete the circle.
             try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.4)) {
                 breakOrbOpacity = 0.0
             }
@@ -766,6 +819,7 @@ struct CellaScreenView: View {
                 swipeProgress = 0.0
             }
             try? await Task.sleep(for: .seconds(0.5))
+            guard !Task.isCancelled else { return }
             swipeActive = false
             viewModel?.highlightLyricIndex = nil
             viewModel?.showLyricSwipe = false
@@ -816,6 +870,27 @@ struct CellaScreenView: View {
                     lineWidth: 1
                 )
                 .frame(height: barHeight)
+        }
+    }
+
+    /// Two-song bridge segment linking outgoing → incoming progress (medium).
+    @ViewBuilder
+    private func transitionBridge(barWidth: CGFloat, barHeight: CGFloat, mapD: CGFloat) -> some View {
+        if isMixing {
+            let from = max(0, min(1, bridgeFrom))
+            let to = max(0, min(1, currentProgress))
+            let x1 = mapD / 2 + from * (barWidth - mapD)
+            let x2 = mapD / 2 + to * (barWidth - mapD)
+            let lo = min(x1, x2), hi = max(x1, x2)
+            Capsule()
+                .fill(
+                    LinearGradient(
+                        colors: [theme.dotActive, theme.haloSecondary],
+                        startPoint: .leading, endPoint: .trailing
+                    ).opacity(0.7)
+                )
+                .frame(width: max(4, hi - lo + 4), height: barHeight + 4)
+                .offset(x: lo - 2, y: 0)
         }
     }
 
@@ -922,6 +997,17 @@ struct CellaScreenView: View {
                 barFillBase(active: active, barHeight: barHeight, fillWidth: fillWidth)
                     .shadow(color: theme.dotActive.opacity(active ? 0.55 : 0.30), radius: active ? 8 : 5)
                     .animation(.snappy, value: barHeight)
+                    // Two-song bridge: a connecting segment linking outgoing →
+                    // incoming progress, medium intensity, on autoMix start + land.
+                    .overlay(alignment: .leading) { transitionBridge(barWidth: bw, barHeight: barHeight, mapD: mapD) }
+                    .animation(.smooth(duration: 0.45), value: transitionBridgeToken)
+                    // app-native snappy reset to incoming on transition
+                    .animation(.smooth(duration: 0.5), value: currentProgress)
+                    .onChange(of: isMixing) { _, new in
+                        if new { bridgeFrom = max(0, min(1, currentProgress)) }
+                        transitionBridgeToken += 1
+                    }
+                    .onChange(of: viewModel?.mixQueue?.currentTrack?.url) { _, _ in transitionBridgeToken += 1 }
                     .overlay(alignment: .trailing) {
                         barKnob(knobD: knobD, active: active, visible: knobVisible)
                             .offset(x: knobD / 2)
